@@ -12,7 +12,7 @@
 
 namespace FlowIOEditor
 {
-    using E = EFlowIOOp;
+    using EFlowEditorOp = EFlowIOOp;
 
     static FName Category(EFlowIOType Type)
     {
@@ -86,15 +86,15 @@ namespace FlowIOEditor
         return true;
     }
 
-    static FText Label(E Op)
+    static FText Label(EFlowEditorOp Op)
     {
         switch (Op)
         {
-        case E::OnOutput: return NSLOCTEXT("FlowIO","Event","On Output");
-        case E::Listener: return NSLOCTEXT("FlowIO","Listener","Listener");
-        case E::CallInput: return NSLOCTEXT("FlowIO","Call","Call Input");
-        case E::And: return NSLOCTEXT("FlowIO","And","AND");
-        default: return StaticEnum<E>()->GetDisplayNameTextByValue(static_cast<int64>(Op));
+        case EFlowEditorOp::OnOutput: return NSLOCTEXT("FlowIO","Event","On Output");
+        case EFlowEditorOp::Listener: return NSLOCTEXT("FlowIO","Listener","Listener");
+        case EFlowEditorOp::CallInput: return NSLOCTEXT("FlowIO","Call","Call Input");
+        case EFlowEditorOp::And: return NSLOCTEXT("FlowIO","And","AND");
+        default: return StaticEnum<EFlowEditorOp>()->GetDisplayNameTextByValue(static_cast<int64>(Op));
         }
     }
 
@@ -171,17 +171,17 @@ namespace FlowIOEditor
         return FSlateStyleRegistry::FindSlateStyle("FlowIOEditor")->GetBrush(Name);
     }
 
-    static FName Icon(E Op)
+    static FName Icon(EFlowEditorOp Op)
     {
         switch (Op)
         {
-        case E::Listener: return "GraphEditor.EventGraph_16x";
-        case E::OnOutput: return "GraphEditor.Event_16x";
-        case E::CallInput: return "GraphEditor.Function_16x";
-        case E::Branch: return "GraphEditor.Branch_16x";
-        case E::Timer: case E::Delay: return "Sequencer.ClockSource.Platform";
-        case E::Sequence: return "GraphEditor.Sequence_16x";
-        case E::Set: case E::Get: return "Kismet.AllClasses.VariableIcon";
+        case EFlowEditorOp::Listener: return "GraphEditor.EventGraph_16x";
+        case EFlowEditorOp::OnOutput: return "GraphEditor.Event_16x";
+        case EFlowEditorOp::CallInput: return "GraphEditor.Function_16x";
+        case EFlowEditorOp::Branch: return "GraphEditor.Branch_16x";
+        case EFlowEditorOp::Timer: case EFlowEditorOp::Delay: return "Sequencer.ClockSource.Platform";
+        case EFlowEditorOp::Sequence: return "GraphEditor.Sequence_16x";
+        case EFlowEditorOp::Set: case EFlowEditorOp::Get: return "Kismet.AllClasses.VariableIcon";
         default: return "GraphEditor.Macro_16x";
         }
     }
@@ -223,26 +223,26 @@ namespace FlowIOEditor
             RightNodeBox.Reset();
             auto* Node = CastChecked<UFlowIOEdNode>(GraphNode);
             const auto& N = Node->Rule;
-            const bool bEndpoint = N.IsEvent() || N.Op == E::CallInput || N.Op == E::WaitForOutput;
-            const bool bVariable = N.Op == E::Get || N.Op == E::Set;
-            const bool bConfig = bEndpoint || bVariable || N.Op == E::Delay || N.Op == E::Timer ||
-                N.Op == E::Counter || N.Op == E::Gate || N.Op == E::CallSubgraph;
+            const bool bEndpoint = N.IsEvent() || N.Op == EFlowEditorOp::CallInput || N.Op == EFlowEditorOp::WaitForOutput;
+            const bool bVariable = N.Op == EFlowEditorOp::Get || N.Op == EFlowEditorOp::Set;
+            const bool bConfig = bEndpoint || bVariable || N.Op == EFlowEditorOp::Delay || N.Op == EFlowEditorOp::Timer ||
+                N.Op == EFlowEditorOp::Counter || N.Op == EFlowEditorOp::Gate || N.Op == EFlowEditorOp::CallSubgraph;
             FString Heading = bConfig ? Label(N.Op).ToString() : Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
-            if (N.Op == E::Listener && N.ListenerClass && N.ListenerClass != UFlowIOListener::StaticClass())
+            if (N.Op == EFlowEditorOp::Listener && N.ListenerClass && N.ListenerClass != UFlowIOListener::StaticClass())
                 Heading = N.ListenerClass->GetDisplayNameText().ToString();
             FString Config;
             if (bEndpoint) Config = N.TargetName.ToString() + TEXT("  ·  ") + N.Port.Id.ToString();
-            if (N.Op == E::WaitForOutput)
+            if (N.Op == EFlowEditorOp::WaitForOutput)
                 Config += FString::Printf(TEXT("  /  %s  %.3g s"), N.WaitMode == EFlowIOWait::All ? TEXT("All") : TEXT("Any"), N.Seconds);
             if (bVariable)
             {
                 auto* V = Node->Canvas()->Asset()->FindVariable(N.Variable);
                 Config = V ? V->Name.ToString() : TEXT("[missing variable]");
             }
-            if (N.Op == E::CallSubgraph) Config = GetNameSafe(N.Subgraph.Get());
-            if (N.Op == E::Counter) Config = FString::Printf(TEXT("Threshold   /   %d"), N.Threshold);
-            if (N.Op == E::Gate) Config = N.bStartOpen ? TEXT("Starts open") : TEXT("Starts closed");
-            if (N.Op == E::Delay || N.Op == E::Timer) Config = FString::Printf(TEXT("%.3g s"), N.Seconds);
+            if (N.Op == EFlowEditorOp::CallSubgraph) Config = GetNameSafe(N.Subgraph.Get());
+            if (N.Op == EFlowEditorOp::Counter) Config = FString::Printf(TEXT("Threshold   /   %d"), N.Threshold);
+            if (N.Op == EFlowEditorOp::Gate) Config = N.bStartOpen ? TEXT("Starts open") : TEXT("Starts closed");
+            if (N.Op == EFlowEditorOp::Delay || N.Op == EFlowEditorOp::Timer) Config = FString::Printf(TEXT("%.3g s"), N.Seconds);
             auto Inner = SNew(SVerticalBox)
                 +SVerticalBox::Slot().AutoHeight().Padding(2,2,2,0)
                 [
@@ -302,10 +302,10 @@ namespace FlowIOEditor
 
     struct FAddAction : FEdGraphSchemaAction
     {
-        E Op;
+        EFlowEditorOp Op;
         FGuid Variable;
 
-        FAddAction(E InOp, const TCHAR* Group, const FFlowIOVariable* Var = nullptr)
+        FAddAction(EFlowEditorOp InOp, const TCHAR* Group, const FFlowIOVariable* Var = nullptr)
             : FEdGraphSchemaAction(FText::FromString(Group),
                 Var ? FText::FromString(Label(InOp).ToString() + TEXT(" ") + Var->Name.ToString()) : Label(InOp),
                 Label(InOp), 0), Op(InOp), Variable(Var ? Var->Id : FGuid()) {}
@@ -332,15 +332,15 @@ using namespace FlowIOEditor;
 
 void UFlowIOSchema::GetGraphContextActions(FGraphContextMenuBuilder& Builder) const
 {
-    for (E Op : {E::OnOutput, E::Listener, E::CallInput})
+    for (EFlowEditorOp Op : {EFlowEditorOp::OnOutput, EFlowEditorOp::Listener, EFlowEditorOp::CallInput})
         Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Actor I/O")));
-    for (E Op : {E::Sequence, E::Delay, E::Branch, E::Compare, E::And, E::Gate, E::Counter, E::DoOnce, E::Timer, E::WaitForOutput})
+    for (EFlowEditorOp Op : {EFlowEditorOp::Sequence, EFlowEditorOp::Delay, EFlowEditorOp::Branch, EFlowEditorOp::Compare, EFlowEditorOp::And, EFlowEditorOp::Gate, EFlowEditorOp::Counter, EFlowEditorOp::DoOnce, EFlowEditorOp::Timer, EFlowEditorOp::WaitForOutput})
         Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Logic")));
-    for (E Op : {E::Entry,E::Return,E::CallSubgraph})
+    for (EFlowEditorOp Op : {EFlowEditorOp::Entry,EFlowEditorOp::Return,EFlowEditorOp::CallSubgraph})
         Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Subgraphs")));
     const UFlowIOGraph* Asset = CastChecked<UFlowIOEdGraph>(Builder.CurrentGraph)->Asset();
     for (const auto& Var : Asset->Variables)
-        for (E Op : {E::Get, E::Set})
+        for (EFlowEditorOp Op : {EFlowEditorOp::Get, EFlowEditorOp::Set})
             Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Variables"), &Var));
 }
 
@@ -435,27 +435,27 @@ TSharedPtr<SGraphNode> UFlowIOEdNode::CreateVisualWidget()
 
 FLinearColor UFlowIOEdNode::GetNodeTitleColor() const
 {
-    if (Rule.Op == E::Entry || Rule.Op == E::Return || Rule.Op == E::CallSubgraph) return FLinearColor(.32f,.11f,.49f);
+    if (Rule.Op == EFlowEditorOp::Entry || Rule.Op == EFlowEditorOp::Return || Rule.Op == EFlowEditorOp::CallSubgraph) return FLinearColor(.32f,.11f,.49f);
     if (Rule.IsEvent()) return FLinearColor(.65f,.055f,.095f);
-    if (Rule.Op == E::CallInput) return FLinearColor(.025f,.38f,.23f);
-    if (Rule.Op == E::Delay || Rule.Op == E::Timer || Rule.Op == E::WaitForOutput) return GetGraph() && Canvas()->PendingNodes.Contains(NodeGuid) ?
+    if (Rule.Op == EFlowEditorOp::CallInput) return FLinearColor(.025f,.38f,.23f);
+    if (Rule.Op == EFlowEditorOp::Delay || Rule.Op == EFlowEditorOp::Timer || Rule.Op == EFlowEditorOp::WaitForOutput) return GetGraph() && Canvas()->PendingNodes.Contains(NodeGuid) ?
         FLinearColor(1.f,.83f,.05f) : FLinearColor(.62f,.26f,.035f);
-    if (Rule.Op == E::Get || Rule.Op == E::Set) return FLinearColor(.30f,.12f,.58f);
+    if (Rule.Op == EFlowEditorOp::Get || Rule.Op == EFlowEditorOp::Set) return FLinearColor(.30f,.12f,.58f);
     return FLinearColor(.045f,.22f,.53f);
 }
 
 FText UFlowIOEdNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
 {
     FString Title = Label(Rule.Op).ToString();
-    if (Rule.IsEvent() || Rule.Op == E::CallInput || Rule.Op == E::WaitForOutput)
+    if (Rule.IsEvent() || Rule.Op == EFlowEditorOp::CallInput || Rule.Op == EFlowEditorOp::WaitForOutput)
         Title += FString::Printf(TEXT("\n%s  ·  %s"), *Rule.TargetName.ToString(), *Rule.Port.Id.ToString());
-    if (Rule.Op == E::Delay || Rule.Op == E::Timer) Title += FString::Printf(TEXT("  %.2g s"), Rule.Seconds);
-    if (Rule.Op == E::Compare)
+    if (Rule.Op == EFlowEditorOp::Delay || Rule.Op == EFlowEditorOp::Timer) Title += FString::Printf(TEXT("  %.2g s"), Rule.Seconds);
+    if (Rule.Op == EFlowEditorOp::Compare)
     {
         const TCHAR* Signs[] = { TEXT("=="), TEXT("!="), TEXT(">"), TEXT(">="), TEXT("<"), TEXT("<=") };
         Title += FString::Printf(TEXT("  %s"), Signs[static_cast<uint8>(Rule.Comparison)]);
     }
-    if (Rule.Op == E::Get || Rule.Op == E::Set)
+    if (Rule.Op == EFlowEditorOp::Get || Rule.Op == EFlowEditorOp::Set)
     {
         const FFlowIOVariable* V = Canvas()->Asset()->FindVariable(Rule.Variable);
         Title += TEXT("  ");
