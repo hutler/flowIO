@@ -1,4 +1,5 @@
 #if WITH_DEV_AUTOMATION_TESTS
+#include "SFlowIORoutes.h"
 #include "FlowIOAssetEditor.h"
 #include "FlowIOGraphActor.h"
 #include "FlowIOComponent.h"
@@ -95,6 +96,7 @@ namespace FlowIOExamples
         TStrongObjectPtr<UFlowIOGraph> Graph;
         TSharedPtr<SWindow> Window;
         TSharedPtr<SFlowIOWorkspace> Workspace;
+        TSharedPtr<SFlowIORoutes> Routes;
         double Start = 0;
         bool bPIE;
         bool bAnnotated;
@@ -153,6 +155,8 @@ namespace FlowIOExamples
                 Start = FPlatformTime::Seconds();
                 if (bPIE)
                 {
+                    Routes=SNew(SFlowIORoutes);
+                    Routes->SetLines(true);
                     Peer->SetTracing(true);
                     Workspace->SelectTrace(Debug.Get());
                     for (TActorIterator<AActor> It(GEditor->PlayWorld); It; ++It)
@@ -189,6 +193,10 @@ namespace FlowIOExamples
                 const auto& Trace = Debug->GetTrace();
                 if (Trace.Num() < 3 && FPlatformTime::Seconds() - Start < 10) return false;
                 const bool bDoors = Graph->GetFName() == "FG_Factory";
+                if (Routes->PulseCount()!=(bBreakpoint?0:bDoors?2:1))
+                    UE_LOG(LogTemp,Error,TEXT("Unexpected number of delivery pulses: %d"),Routes->PulseCount());
+                Routes->SetLines(false);
+                if (Routes->PulseCount()) UE_LOG(LogTemp,Error,TEXT("Lines disabled but pulses remain"));
                 if (bBreakpoint)
                 {
                     if (Trace.Num() != 3 || Debug->GetPausedNode() != Graph->Nodes[2].Id || *Deliveries != 0 ||

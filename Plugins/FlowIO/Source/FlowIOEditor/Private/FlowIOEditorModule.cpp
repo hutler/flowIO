@@ -5,6 +5,12 @@
 #include "Engine/Engine.h"
 #include "EngineUtils.h"
 #include "FlowIOScene.h"
+#include "SFlowIORoutes.h"
+#include "Framework/Docking/TabManager.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Widgets/Docking/SDockTab.h"
+#include "WorkspaceMenuStructure.h"
+#include "WorkspaceMenuStructureModule.h"
 #include "Brushes/SlateBoxBrush.h"
 #include "Interfaces/IPluginManager.h"
 #include "Styling/SlateStyle.h"
@@ -41,11 +47,22 @@ public:
         Box(TEXT("Active"), TEXT("FlowNode_Shadow_Active"), FMargin(18.f/64.f));
         Box(TEXT("Recent"), TEXT("FlowNode_Shadow_WasActive"), FMargin(18.f/64.f));
         FSlateStyleRegistry::RegisterSlateStyle(*Style);
+        if (!IsRunningCommandlet())
+        {
+            FGlobalTabmanager::Get()->RegisterNomadTabSpawner("FlowIO.Routes",
+                FOnSpawnTab::CreateLambda([](const FSpawnTabArgs&)
+                {
+                    return SNew(SDockTab).TabRole(ETabRole::NomadTab)[SNew(SFlowIORoutes)];
+                })).SetDisplayName(INVTEXT("FlowIO Routes"))
+                .SetGroup(WorkspaceMenu::GetMenuStructure().GetLevelEditorCategory())
+                .SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(),"GraphEditor.EventGraph_16x"));
+        }
         ResumeHandle = FEditorDelegates::ResumePIE.AddStatic(&Resume);
         Handle = AFlowIOGraphActor::OnMapCheck.AddStatic(&FFlowIOScene::CheckMap);
     }
     void ShutdownModule() override
     {
+        if (FSlateApplication::IsInitialized()) FGlobalTabmanager::Get()->UnregisterNomadTabSpawner("FlowIO.Routes");
         FEditorDelegates::ResumePIE.Remove(ResumeHandle);
         AFlowIOGraphActor::OnMapCheck.Remove(Handle);
         FSlateStyleRegistry::UnRegisterSlateStyle(*Style);

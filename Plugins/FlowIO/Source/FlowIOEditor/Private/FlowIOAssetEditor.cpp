@@ -1,4 +1,5 @@
 #include "FlowIOAssetEditor.h"
+#include "FlowIORoutes.h"
 #include "SFlowIOWorkspace.h"
 #include "Editor.h"
 #include "Framework/Commands/GenericCommands.h"
@@ -95,6 +96,7 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
     Canvas->Rebuild();
     Canvas->OnStored.BindSPLambda(this, [this]
     {
+        FFlowIORouteIndex::Changed.Broadcast(nullptr);
         if (Diagnostics) Diagnostics->ClearChildren();
         RefreshMatches();
         Status = LOCTEXT("Modified", "Graph changed    ·    Validate to check connections");
@@ -140,6 +142,10 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
     {
         if (Canvas->Asset() == Graph) FocusNode(Id);
     });
+    FFlowIORouteIndex::Changed.AddSPLambda(this,[this](UFlowIOGraph* Graph)
+    {
+        if (Graph == Canvas->Asset()) PostUndo(true);
+    });
     FEditorDelegates::MapChange.AddSPLambda(this,[this](uint32){ Reindex(); });
     Events.OnSelectionChanged = SGraphEditor::FOnSelectionChanged::CreateSP(this, &SFlowIOWorkspace::SelectionChanged);
     GraphView = SNew(SGraphEditor)
@@ -166,6 +172,10 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
                     .Font(FCoreStyle::GetDefaultFontStyle("Bold", 13))]
                 +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
                 [SNew(STextBlock).Text(FText::FromString(Asset->GetName())).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]
+                +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3,0)
+                [SNew(SButton).Text(INVTEXT("Routes")).OnClicked_Lambda([]{
+                    FGlobalTabmanager::Get()->TryInvokeTab(FTabId("FlowIO.Routes"));
+                    return FReply::Handled(); })]
                 +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3,0)
                 [MakeFindBar()]
                 +SHorizontalBox::Slot().AutoWidth().Padding(3,0)

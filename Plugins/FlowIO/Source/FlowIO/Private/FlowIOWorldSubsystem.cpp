@@ -1,5 +1,9 @@
 #include "FlowIOWorldSubsystem.h"
 #include "FlowIOComponent.h"
+#if WITH_EDITOR
+#include "Engine/World.h"
+UFlowIOWorldSubsystem::FDelivered UFlowIOWorldSubsystem::OnDelivered;
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogFlowIO, Log, All);
 
@@ -80,6 +84,11 @@ FFlowIODelivery UFlowIOWorldSubsystem::Dispatch(FName Target, FName Input, const
         const FString Name = Details && bPresent ? Component->GetOwner()->GetActorNameOrLabel() : FString();
         const bool bAccepted = bPresent && Component->Receive(Input, Event);
         if (bAccepted) ++Result.Delivered;
+#if WITH_EDITOR
+        if (bAccepted && OnDelivered.IsBound() && Event.Source.IsValid() && Weak.IsValid() &&
+            GetWorld()->WorldType == EWorldType::PIE)
+            OnDelivered.Broadcast(Event.Source.Get(), Weak->GetOwner(), Event.Output, Target, Input);
+#endif
         if (Details && Details->Num() < 32)
             Details->Add(!bPresent ? FString(TEXT("Removed before delivery")) :
                 Name + (bAccepted ? TEXT("  OK") : TEXT("  missing input or incompatible payload")));

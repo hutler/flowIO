@@ -13,6 +13,10 @@ class FLOWIO_API UFlowIOWorldSubsystem : public UWorldSubsystem
     GENERATED_BODY()
 
 public:
+#if WITH_EDITOR
+    DECLARE_MULTICAST_DELEGATE_FiveParams(FDelivered, AActor*, AActor*, FName, FName, FName);
+    static FDelivered OnDelivered;
+#endif
     using FGroup = TArray<TWeakObjectPtr<UFlowIOComponent>>;
     DECLARE_MULTICAST_DELEGATE_TwoParams(FRegistrationChanged, UFlowIOComponent*, bool);
     FRegistrationChanged RegistrationChanged;

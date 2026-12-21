@@ -8,6 +8,6 @@ public class FlowIOEditor : ModuleRules
         RuntimeDependencies.Add("$(PluginDir)/ThirdParty/FlowGraph/LICENSE.txt", StagedFileType.NonUFS);
         PrivateDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "FlowIO",
             "UnrealEd", "GraphEditor", "Slate", "SlateCore", "InputCore", "PropertyEditor",
-            "AssetDefinition", "AssetTools", "ToolMenus", "EditorFramework", "ApplicationCore", "Projects" });
+            "AssetDefinition", "AssetTools", "ToolMenus", "EditorFramework", "ApplicationCore", "Projects", "WorkspaceMenuStructure", "LevelEditor" });
     }
 }
