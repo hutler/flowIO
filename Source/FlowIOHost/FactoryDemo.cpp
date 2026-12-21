@@ -42,6 +42,7 @@ AFactoryDoor::AFactoryDoor()
 {
     IO->SetTargetName("FactoryDoors");
     IO->Inputs.AddDefaulted_GetRef().Id = "Open";
+    IO->Outputs.AddDefaulted_GetRef().Id = "OnOpened";
     auto* Panel = CreateDefaultSubobject<UStaticMeshComponent>("Panel");
     Panel->SetupAttachment(RootComponent);
     static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
@@ -56,12 +57,13 @@ void AFactoryDoor::BeginPlay()
     IO->InputReceived.AddUObject(this, &AFactoryDoor::Receive);
 }
 
-void AFactoryDoor::Receive(FName Port, const FFlowIOEvent&)
+void AFactoryDoor::Receive(FName Port, const FFlowIOEvent& Event)
 {
     if (Port != "Open") return;
     ++Opens;
     bOpen = true;
     SetActorLocation(ClosedPosition + FVector(0,0,320));
+    IO->EmitOutput("OnOpened", {}, Event.Instigator.Get());
 }
 
 void AFactoryDoor::Close()

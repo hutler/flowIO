@@ -11,23 +11,51 @@ TArray<FFlowIOPin> FFlowIONode::Pins(const UFlowIOGraph& Asset) const
     auto Exec = [&](FName Name, bool Input = false) { Result.Add({Name, Input, true}); };
     auto Data = [&](FName Name, bool Input, EFlowIOType Type) { Result.Add({Name, Input, false, Type}); };
     using E = EFlowIOOp;
-    if (!IsEvent() && Op != E::Get && Op != E::And && Op != E::Compare) Exec("In", true);
+    if (!IsEvent() && Op != E::Entry && Op != E::Get && Op != E::And && Op != E::Compare) Exec("In", true);
     switch (Op)
     {
+    case E::CallSubgraph:
+        Exec("Out"); Exec("Timeout");
+        if (Subgraph)
+        {
+            for (const auto& N : Subgraph->Nodes)
+            {
+                if (N.Op != E::Entry && N.Op != E::Return) continue;
+                TArray<FName> Fields;
+                N.Port.Fields.GetKeys(Fields);
+                Fields.Sort(FNameLexicalLess());
+                for (FName Key : Fields)
+                    Data(Key, N.Op == E::Entry, N.Port.Fields[Key]);
+            }
+        }
+        break;
+    case E::Entry:
+    case E::Return:
     case E::OnOutput:
     case E::Listener:
     case E::CallInput:
     {
-        Exec("Out");
+        if (Op != E::Return) Exec("Out");
         TArray<FName> Names;
         Port.Fields.GetKeys(Names);
         Names.Sort(FNameLexicalLess());
-        for (const FName Key : Names) Data(Key, !IsEvent(), Port.Fields[Key]);
+        for (const FName Key : Names) Data(Key, !IsEvent() && Op != E::Entry, Port.Fields[Key]);
         break;
     }
     case E::Sequence:
         for (int32 I = 0; I < FMath::Clamp(Branches, 2, 32); ++I) Exec(SequencePin(I));
         break;
+    case E::WaitForOutput:
+        Exec("Cancel",true); Exec("Armed"); Exec("Completed"); Exec("Empty"); Exec("Lost"); Exec("Timeout");
+        break;
+    case E::Gate:
+        Exec("Open",true); Exec("Close",true); Exec("Toggle",true); Exec("Out"); break;
+    case E::Counter:
+        Exec("Reset",true); Exec("Reached"); break;
+    case E::DoOnce:
+        Exec("Reset",true); Exec("Out"); break;
+    case E::Timer:
+        Exec("Cancel",true); Exec("Out"); break;
     case E::Delay: Exec("Out"); break;
     case E::Branch:
         Exec("True"); Exec("False"); Data("Condition", true, EFlowIOType::Bool);
@@ -107,6 +135,13 @@ void UFlowIOGraph::PostEditChangeProperty(FPropertyChangedEvent& Event)
 
 bool UFlowIOGraph::Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink) const
 {
+    TSet<const UFlowIOGraph*> Visiting, Checked;
+    return CompileInternal(Plan, PreviewLink, Visiting, Checked);
+}
+
+bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink,
+                                   TSet<const UFlowIOGraph*>& Visiting, TSet<const UFlowIOGraph*>& Checked) const
+{
     const bool bCheckSettings = !PreviewLink;
     using E = EFlowIOOp;
     using FSocket = FFlowIOPlan::FSocket;
@@ -117,6 +152,9 @@ bool UFlowIOGraph::Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink) co
         Plan.Error = Message;
         return false;
     };
+    if (Visiting.Contains(this)) return Fail({}, TEXT("Recursive subgraph dependency"));
+    if (Visiting.Num() >= 32) return Fail({}, TEXT("Subgraph nesting exceeds 32 graphs"));
+    Visiting.Add(this);
     if (FormatVersion != 1) return Fail({}, TEXT("Unsupported FlowIO format"));
     TSet<FName> Names;
     TSet<FGuid> VariableIds;
@@ -136,14 +174,41 @@ bool UFlowIOGraph::Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink) co
         if (!N.Id.IsValid() || Index.Contains(N.Id)) return Fail(N.Id, TEXT("Invalid or duplicate node ID"));
         Index.Add(N.Id, I);
         if (N.IsEvent()) Plan.Events.Add(I);
+        if (N.Op == E::Entry || N.Op == E::Return)
+        {
+            auto& Slot = N.Op == E::Entry ? Plan.Entry : Plan.Return;
+            if (Slot != INDEX_NONE) return Fail(N.Id, TEXT("Use a single Entry and Return per subgraph"));
+            Slot = I;
+        }
+        if (bCheckSettings && N.Op == E::CallSubgraph)
+        {
+            if (!N.Subgraph) return Fail(N.Id, TEXT("Choose a subgraph"));
+            if (!FMath::IsFinite(N.CallTimeout) || N.CallTimeout <= 0) return Fail(N.Id, TEXT("Invalid subgraph timeout"));
+            for (const auto& Pair : N.Roles)
+                if (Pair.Key.IsNone() || Pair.Value.IsNone()) return Fail(N.Id, TEXT("Specify both role and target name"));
+            if (!Checked.Contains(N.Subgraph.Get()))
+            {
+                FFlowIOPlan Child;
+                if (!N.Subgraph->CompileInternal(Child, nullptr, Visiting, Checked))
+                    return Fail(N.Id, *(N.Subgraph->GetName() + TEXT(" / ") + Child.Error));
+                if (Child.Entry == INDEX_NONE || Child.Return == INDEX_NONE)
+                    return Fail(N.Id, TEXT("Subgraph needs Entry and Return"));
+            }
+        }
         if (bCheckSettings)
         {
-            if ((N.IsEvent() || N.Op == E::CallInput) && (N.TargetName.IsNone() || N.Port.Id.IsNone()))
+            if ((N.IsEvent() || N.Op == E::CallInput || N.Op == E::WaitForOutput) && (N.TargetName.IsNone() || N.Port.Id.IsNone()))
                 return Fail(N.Id, TEXT("Specify Target Name and Port ID"));
             if (N.Op == E::Listener && (!N.ListenerClass || N.ListenerClass->HasAnyClassFlags(CLASS_Abstract)))
                 return Fail(N.Id, TEXT("Choose a concrete listener class"));
             if (N.Op == E::Delay && (!FMath::IsFinite(N.Seconds) || N.Seconds < 0))
                 return Fail(N.Id, TEXT("Delay must be finite and non-negative"));
+            if (N.Op == E::WaitForOutput && (!FMath::IsFinite(N.Seconds) || N.Seconds <= 0))
+                return Fail(N.Id, TEXT("Wait For Output needs a positive timeout"));
+            if (N.Op == E::Counter && N.Threshold < 1)
+                return Fail(N.Id, TEXT("Counter threshold must be at least one"));
+            if (N.Op == E::Timer && (!FMath::IsFinite(N.Seconds) || N.Seconds <= 0))
+                return Fail(N.Id, TEXT("Timer needs a positive duration"));
             if (N.Op == E::Sequence && (N.Branches < 2 || N.Branches > 32))
                 return Fail(N.Id, TEXT("Sequence requires 2 to 32 branches"));
             if ((N.Op == E::Get || N.Op == E::Set) && !VariableIds.Contains(N.Variable))
@@ -178,7 +243,7 @@ bool UFlowIOGraph::Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink) co
         if (Out->bExec)
         {
             if (Plan.Next.Contains(From)) return Fail(L.From, TEXT("Use Sequence to split execution"));
-            Plan.Next.Add(From, *B);
+            Plan.Next.Add(From, To);
             Exec[*A].Add(*B);
         }
         else
@@ -195,7 +260,7 @@ bool UFlowIOGraph::Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink) co
         TArray<int32> Degree, Depth, Ready;
         Degree.Init(0, Nodes.Num());
         Depth.Init(0, Nodes.Num());
-        auto IsWait = [&](int32 I) { return !bData && Nodes[I].Op == E::Delay && Nodes[I].Seconds > 0; };
+        auto IsWait = [&](int32 I) { return !bData && (Nodes[I].Op == E::Delay || Nodes[I].Op == E::Timer) && Nodes[I].Seconds > 0; };
         for (int32 I = 0; I < Nodes.Num(); ++I)
             if (!IsWait(I)) for (int32 J : Edges[I]) ++Degree[J];
         for (int32 I = 0; I < Nodes.Num(); ++I) if (!Degree[I]) Ready.Add(I);
@@ -216,8 +281,12 @@ bool UFlowIOGraph::Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink) co
     };
     if (!CheckOrder(Data, true) || !CheckOrder(Exec, false)) return false;
 
+    if (bCheckSettings && (Plan.Entry == INDEX_NONE) != (Plan.Return == INDEX_NONE))
+        return Fail({}, TEXT("Entry and Return must be paired"));
     // Every reachable consumer must read only its own event, including via pure nodes.
-    for (int32 Root : Plan.Events)
+    auto Roots = Plan.Events;
+    if (Plan.Entry != INDEX_NONE) Roots.Add(Plan.Entry);
+    for (int32 Root : Roots)
     {
         TSet<int32> Visited;
         TArray<int32> Pending{Root};
@@ -226,10 +295,32 @@ bool UFlowIOGraph::Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink) co
             const int32 I = Pending.Pop();
             if (Visited.Contains(I)) continue;
             Visited.Add(I);
-            if (Nodes[I].IsEvent() && I != Root) return Fail(Nodes[Root].Id, TEXT("Data belongs to another event"));
+            if ((Nodes[I].IsEvent() || Nodes[I].Op == E::Entry) && I != Root) return Fail(Nodes[Root].Id, TEXT("Data belongs to another event"));
             Pending.Append(Exec[I]);
+            for (int32 Producer : Data[I])
+                if (Nodes[Producer].Op != E::CallSubgraph) Pending.Add(Producer);
+        }
+        if (Root == Plan.Entry && bCheckSettings && !Visited.Contains(Plan.Return))
+            return Fail(Nodes[Root].Id, TEXT("Entry cannot reach Return"));
+    }
+    // A result is available only on paths that have crossed the call's success pin.
+    for (int32 Call=0; Call<Nodes.Num(); ++Call)
+    {
+        if (Nodes[Call].Op != E::CallSubgraph) continue;
+        TSet<int32> Seen;
+        TArray<int32> Pending=Roots;
+        while (Pending.Num())
+        {
+            int32 I=Pending.Pop();
+            if (Seen.Contains(I)) continue;
+            Seen.Add(I);
+            if (Data[I].Contains(Call)) return Fail(Nodes[I].Id, TEXT("Result requires successful subgraph execution"));
             Pending.Append(Data[I]);
+            if (I != Call) Pending.Append(Exec[I]);
+            else if (auto* Timeout=Plan.Next.Find(FSocket(I,"Timeout"))) Pending.Add(Timeout->Key);
         }
     }
+    Visiting.Remove(this);
+    Checked.Add(this);
     return true;
 }

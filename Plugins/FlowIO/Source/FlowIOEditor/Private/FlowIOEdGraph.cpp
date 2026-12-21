@@ -21,6 +21,8 @@ namespace FlowIOEditor
         case EFlowIOType::Bool: return "bool";
         case EFlowIOType::Integer: return "int";
         case EFlowIOType::Float: return "float";
+        case EFlowIOType::String: return "string";
+        case EFlowIOType::GameplayTag: return "tag";
         default: return "name";
         }
     }
@@ -30,19 +32,15 @@ namespace FlowIOEditor
         if (Pin == "bool") return FLinearColor(1.f, .08f, .16f);
         if (Pin == "int") return FLinearColor(.04f, .83f, .74f);
         if (Pin == "float") return FLinearColor(.46f, .9f, .12f);
+        if (Pin == "string") return FLinearColor(1.f,.14f,.68f);
+        if (Pin == "tag") return FLinearColor(1.f,.62f,.08f);
         if (Pin == "name") return FLinearColor(.69f, .28f, 1.f);
         return FLinearColor(.92f, .94f, 1.f);
     }
 
     static FString Text(const FFlowIOValue& Value)
     {
-        switch (Value.Type)
-        {
-        case EFlowIOType::Bool: return Value.BoolValue ? TEXT("true") : TEXT("false");
-        case EFlowIOType::Integer: return LexToString(Value.IntValue);
-        case EFlowIOType::Float: return FString::SanitizeFloat(Value.FloatValue);
-        default: return Value.NameValue.ToString();
-        }
+        return Value.Display();
     }
 
     static bool Parse(FName Type, const FString& String, FFlowIOValue& Out)
@@ -63,6 +61,21 @@ namespace FlowIOEditor
         {
             Out.Type = EFlowIOType::Bool;
             if (!LexTryParseString(Out.BoolValue, *String)) return false;
+        }
+        else if (Type == "string")
+        {
+            Out.Type = EFlowIOType::String;
+            Out.StringValue = String;
+        }
+        else if (Type == "tag")
+        {
+            Out.Type = EFlowIOType::GameplayTag;
+            if (String.Len() >= NAME_SIZE) return false;
+            if (!String.IsEmpty() && !String.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+            {
+                Out.TagValue = FGameplayTag::RequestGameplayTag(FName(*String), false);
+                if (!Out.TagValue.IsValid()) return false;
+            }
         }
         else if (Type == "name")
         {
@@ -135,6 +148,14 @@ namespace FlowIOEditor
                 .MinDesiredWidth(44.f)
                 .Visibility(this, &SValuePin::GetDefaultValueVisibility)
                 .Text_Lambda([this] { return FText::FromString(GraphPinObj->DefaultValue); })
+                .OnVerifyTextChanged_Lambda([this](const FText& Value, FText& Error)
+                {
+                    if (!GraphPinObj || GraphPinObj->PinType.PinCategory != "tag") return true;
+                    FFlowIOValue Parsed;
+                    if (Parse("tag", Value.ToString(), Parsed)) return true;
+                    Error = INVTEXT("Choose a registered Gameplay Tag or leave the field empty.");
+                    return false;
+                })
                 .OnTextCommitted_Lambda([this](const FText& Value, ETextCommit::Type)
                 {
                     if (GraphPinObj) GraphPinObj->GetSchema()->TrySetDefaultValue(*GraphPinObj, Value.ToString());
@@ -158,7 +179,7 @@ namespace FlowIOEditor
         case E::OnOutput: return "GraphEditor.Event_16x";
         case E::CallInput: return "GraphEditor.Function_16x";
         case E::Branch: return "GraphEditor.Branch_16x";
-        case E::Delay: return "Sequencer.ClockSource.Platform";
+        case E::Timer: case E::Delay: return "Sequencer.ClockSource.Platform";
         case E::Sequence: return "GraphEditor.Sequence_16x";
         case E::Set: case E::Get: return "Kismet.AllClasses.VariableIcon";
         default: return "GraphEditor.Macro_16x";
@@ -202,20 +223,26 @@ namespace FlowIOEditor
             RightNodeBox.Reset();
             auto* Node = CastChecked<UFlowIOEdNode>(GraphNode);
             const auto& N = Node->Rule;
-            const bool bEndpoint = N.IsEvent() || N.Op == E::CallInput;
+            const bool bEndpoint = N.IsEvent() || N.Op == E::CallInput || N.Op == E::WaitForOutput;
             const bool bVariable = N.Op == E::Get || N.Op == E::Set;
-            const bool bConfig = bEndpoint || bVariable || N.Op == E::Delay;
+            const bool bConfig = bEndpoint || bVariable || N.Op == E::Delay || N.Op == E::Timer ||
+                N.Op == E::Counter || N.Op == E::Gate || N.Op == E::CallSubgraph;
             FString Heading = bConfig ? Label(N.Op).ToString() : Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
             if (N.Op == E::Listener && N.ListenerClass && N.ListenerClass != UFlowIOListener::StaticClass())
                 Heading = N.ListenerClass->GetDisplayNameText().ToString();
             FString Config;
             if (bEndpoint) Config = N.TargetName.ToString() + TEXT("  ·  ") + N.Port.Id.ToString();
+            if (N.Op == E::WaitForOutput)
+                Config += FString::Printf(TEXT("  /  %s  %.3g s"), N.WaitMode == EFlowIOWait::All ? TEXT("All") : TEXT("Any"), N.Seconds);
             if (bVariable)
             {
                 auto* V = Node->Canvas()->Asset()->FindVariable(N.Variable);
                 Config = V ? V->Name.ToString() : TEXT("[missing variable]");
             }
-            if (N.Op == E::Delay) Config = FString::Printf(TEXT("%.3g s"), N.Seconds);
+            if (N.Op == E::CallSubgraph) Config = GetNameSafe(N.Subgraph.Get());
+            if (N.Op == E::Counter) Config = FString::Printf(TEXT("Threshold   /   %d"), N.Threshold);
+            if (N.Op == E::Gate) Config = N.bStartOpen ? TEXT("Starts open") : TEXT("Starts closed");
+            if (N.Op == E::Delay || N.Op == E::Timer) Config = FString::Printf(TEXT("%.3g s"), N.Seconds);
             auto Inner = SNew(SVerticalBox)
                 +SVerticalBox::Slot().AutoHeight().Padding(2,2,2,0)
                 [
@@ -307,8 +334,10 @@ void UFlowIOSchema::GetGraphContextActions(FGraphContextMenuBuilder& Builder) co
 {
     for (E Op : {E::OnOutput, E::Listener, E::CallInput})
         Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Actor I/O")));
-    for (E Op : {E::Sequence, E::Delay, E::Branch, E::Compare, E::And})
+    for (E Op : {E::Sequence, E::Delay, E::Branch, E::Compare, E::And, E::Gate, E::Counter, E::DoOnce, E::Timer, E::WaitForOutput})
         Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Logic")));
+    for (E Op : {E::Entry,E::Return,E::CallSubgraph})
+        Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Subgraphs")));
     const UFlowIOGraph* Asset = CastChecked<UFlowIOEdGraph>(Builder.CurrentGraph)->Asset();
     for (const auto& Var : Asset->Variables)
         for (E Op : {E::Get, E::Set})
@@ -406,9 +435,10 @@ TSharedPtr<SGraphNode> UFlowIOEdNode::CreateVisualWidget()
 
 FLinearColor UFlowIOEdNode::GetNodeTitleColor() const
 {
+    if (Rule.Op == E::Entry || Rule.Op == E::Return || Rule.Op == E::CallSubgraph) return FLinearColor(.32f,.11f,.49f);
     if (Rule.IsEvent()) return FLinearColor(.65f,.055f,.095f);
     if (Rule.Op == E::CallInput) return FLinearColor(.025f,.38f,.23f);
-    if (Rule.Op == E::Delay) return GetGraph() && Canvas()->PendingNodes.Contains(NodeGuid) ?
+    if (Rule.Op == E::Delay || Rule.Op == E::Timer || Rule.Op == E::WaitForOutput) return GetGraph() && Canvas()->PendingNodes.Contains(NodeGuid) ?
         FLinearColor(1.f,.83f,.05f) : FLinearColor(.62f,.26f,.035f);
     if (Rule.Op == E::Get || Rule.Op == E::Set) return FLinearColor(.30f,.12f,.58f);
     return FLinearColor(.045f,.22f,.53f);
@@ -417,9 +447,9 @@ FLinearColor UFlowIOEdNode::GetNodeTitleColor() const
 FText UFlowIOEdNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
 {
     FString Title = Label(Rule.Op).ToString();
-    if (Rule.IsEvent() || Rule.Op == E::CallInput)
+    if (Rule.IsEvent() || Rule.Op == E::CallInput || Rule.Op == E::WaitForOutput)
         Title += FString::Printf(TEXT("\n%s  ·  %s"), *Rule.TargetName.ToString(), *Rule.Port.Id.ToString());
-    if (Rule.Op == E::Delay) Title += FString::Printf(TEXT("  %.2g s"), Rule.Seconds);
+    if (Rule.Op == E::Delay || Rule.Op == E::Timer) Title += FString::Printf(TEXT("  %.2g s"), Rule.Seconds);
     if (Rule.Op == E::Compare)
     {
         const TCHAR* Signs[] = { TEXT("=="), TEXT("!="), TEXT(">"), TEXT(">="), TEXT("<"), TEXT("<=") };

@@ -61,12 +61,15 @@ protected:
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
+    using FResults = TMap<FGuid, FFlowIOPayload>;
     struct FStep
     {
         int32 Index;
         TSharedPtr<const FFlowIOEvent> Event;
         FGuid Previous;
         FName PreviousPin;
+        FName Input = "In";
+        TSharedPtr<const FResults> Results = nullptr;
     };
 
     UPROPERTY(Transient)
@@ -86,6 +89,28 @@ private:
     TMap<FGuid, FFlowIOValue> Variables;
     TArray<FStep> Queue;
     TMap<uint64, FTimerHandle> Timers;
+    UPROPERTY(Transient)
+    TMap<uint64,TObjectPtr<AFlowIOGraphActor>> ChildCalls;
+
+    TFunction<void(const FFlowIOPayload&)> OnReturn;
+    TMap<FName,FName> RoleBindings;
+    void CallChild(const FStep& Step, FFlowIOPayload Arguments);
+    void CompleteChild(uint64 Key, FStep Step, const FFlowIOPayload* Result);
+    void CancelChildren();
+
+    struct FPendingOutput
+    {
+        FStep Step;
+        TSet<TWeakObjectPtr<AActor>> Remaining;
+        TWeakObjectPtr<UFlowIOListener> Subscription;
+    };
+    TMap<uint64, FPendingOutput> PendingOutputs;
+    void BeginWait(const FStep& Step);
+    void FinishWait(uint64 Key, FName Exit);
+    void SourceRemoved(AActor* Source);
+    void Follow(const FStep& Step, FName Pin);
+    TMap<FGuid, int32> State;
+    TMap<FGuid, uint64> Restartable;
     uint64 NextTimer = 0;
     uint64 Generation = 0;
     bool bDraining = false;

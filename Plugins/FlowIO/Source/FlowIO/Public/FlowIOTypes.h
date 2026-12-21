@@ -2,12 +2,13 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "GameplayTagContainer.h"
 #include "FlowIOTypes.generated.h"
 
 UENUM(BlueprintType)
 enum class EFlowIOType : uint8
 {
-    Bool, Integer, Float, Name
+    Bool, Integer, Float, Name, String, GameplayTag
 };
 
 USTRUCT(BlueprintType)
@@ -29,6 +30,26 @@ struct FLOWIO_API FFlowIOValue
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO", meta=(EditCondition="Type == EFlowIOType::Name", EditConditionHides))
     FName NameValue;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO", meta=(EditCondition="Type == EFlowIOType::String", EditConditionHides))
+    FString StringValue;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO", meta=(EditCondition="Type == EFlowIOType::GameplayTag", EditConditionHides))
+    FGameplayTag TagValue;
+
+    FString Display() const
+    {
+        switch (Type)
+        {
+        case EFlowIOType::Bool: return BoolValue ? TEXT("true") : TEXT("false");
+        case EFlowIOType::Integer: return LexToString(IntValue);
+        case EFlowIOType::Float: return FString::SanitizeFloat(FloatValue);
+        case EFlowIOType::Name: return NameValue.ToString();
+        case EFlowIOType::String: return StringValue;
+        case EFlowIOType::GameplayTag: return TagValue.IsValid() ? TagValue.ToString() : FString();
+        }
+        return FString();
+    }
 };
 
 USTRUCT(BlueprintType)

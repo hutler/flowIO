@@ -530,4 +530,328 @@ bool FFlowIOLoopGuard::RunTest(const FString& Parameters)
     TestEqual(TEXT("No subscriptions left"), Calls, WhenStopped);
     return true;
 }
+
+#include "NativeGameplayTags.h"
+#include "UObject/StructOnScope.h"
+UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_FlowIOTestAlarm, "FlowIO.Tests.Alarm");
+
+namespace FlowIOTests
+{
+    class FTypedDelay final : public IAutomationLatentCommand
+    {
+        FTestWorld Scene;
+        FAutomationTestBase* Test;
+        uint64 Frame = GFrameCounter;
+        int32 Received = 0;
+    public:
+        explicit FTypedDelay(FAutomationTestBase* T) : Test(T)
+        {
+            FBuilder B;
+            auto& Text = B.Graph->Variables.AddDefaulted_GetRef();
+            Text.Name = "Message";
+            Text.Initial.Type = EFlowIOType::String;
+            B.Add(E::OnOutput, "Console", "Alert").Port.Fields = {
+                {"Text", EFlowIOType::String}, {"Kind", EFlowIOType::GameplayTag}};
+            B.Add(E::Set).Variable = Text.Id;
+            B.Add(E::Delay).Seconds = .2f;
+            B.Add(E::CallInput, "HUD", "Show");
+            B.Graph->Nodes[3].Port.Fields = B.Graph->Nodes[0].Port.Fields;
+            B.Add(E::Get).Variable = Text.Id;
+            B.Link(0,1); B.Link(1,2); B.Link(2,3);
+            B.Link(0,1,"Text","Value"); B.Link(4,3,"Value","Text"); B.Link(0,3,"Kind","Kind");
+            FFlowIOPlan Plan;
+            B.Graph->Nodes[3].Port.Fields["Kind"] = EFlowIOType::Name;
+            Test->TestFalse(TEXT("Tag cannot bind to Name"),B.Graph->Compile(Plan));
+            B.Graph->Nodes[3].Port.Fields["Kind"] = EFlowIOType::GameplayTag;
+            auto* Console = Scene.Spawn("Console",NAME_None,B.Graph->Nodes[0].Port);
+            auto* HUD = Scene.Spawn("HUD","Show");
+            HUD->Inputs[0].Fields = B.Graph->Nodes[3].Port.Fields;
+            HUD->InputReceived.AddLambda([this](FName,const FFlowIOEvent& Event)
+            {
+                ++Received;
+                Test->TestEqual(TEXT("Unicode preserved"),Event.Data.Fields["Text"].StringValue,FString(TEXT("Дверь № 7")));
+                Test->TestTrue(TEXT("Tag preserved"),Event.Data.Fields["Kind"].TagValue == TAG_FlowIOTestAlarm);
+                Test->TestNull(TEXT("Destroyed instigator"),Event.Instigator.Get());
+            });
+            auto* Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+            Runner->Graph=B.Graph;
+            Test->TestTrue(TEXT("Typed graph starts"),Runner->Start());
+            auto* Sender=Scene.World->SpawnActor<AActor>();
+            // Exercise the same reflected function and parameters that Blueprint calls.
+            auto* Fn=Console->FindFunctionChecked(GET_FUNCTION_NAME_CHECKED(UFlowIOComponent,EmitOutput));
+            FStructOnScope Args(Fn);
+            auto* Memory=Args.GetStructMemory();
+            FindFProperty<FNameProperty>(Fn,"Output")->SetPropertyValue_InContainer(Memory,"Alert");
+            FindFProperty<FObjectProperty>(Fn,"InstigatorActor")->SetObjectPropertyValue_InContainer(Memory,Sender);
+            auto* Data=FindFProperty<FStructProperty>(Fn,"Data")->ContainerPtrToValuePtr<FFlowIOPayload>(Memory);
+            auto& Message=Data->Fields.Add("Text");
+            Message.Type=EFlowIOType::String;
+            Message.StringValue=TEXT("Дверь № 7");
+            auto& Kind=Data->Fields.Add("Kind");
+            Kind.Type=EFlowIOType::GameplayTag;
+            Kind.TagValue=TAG_FlowIOTestAlarm;
+            Console->ProcessEvent(Fn,Memory);
+            Data->Fields.Reset();
+            Sender->Destroy();
+            Test->TestEqual(TEXT("Waits for delay"),Received,0);
+            Scene.World->GetTimerManager().Tick(0);
+        }
+        bool Update() override
+        {
+            if (Frame==GFrameCounter) return false;
+            Scene.World->GetTimerManager().Tick(.5f);
+            Test->TestEqual(TEXT("Reflected payload delivered"),Received,1);
+            return true;
+        }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOTyped,"FlowIO.Graph.TypedDelay",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOTyped::RunTest(const FString&)
+{
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOTests::FTypedDelay(this));
+    return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOControls,"FlowIO.Graph.Controls",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOControls::RunTest(const FString&)
+{
+    using namespace FlowIOTests;
+    FTestWorld Scene;
+    FBuilder B;
+    B.Add(E::OnOutput,"Panel","Press");
+    B.Add(E::Counter).Threshold=3;
+    B.Add(E::Sequence);
+    B.Add(E::Gate);
+    B.Add(E::DoOnce);
+    B.Add(E::CallInput,"Door","Open");
+    B.Add(E::OnOutput,"Panel","Reset");
+    B.Add(E::Sequence).Branches=3;
+    B.Add(E::Timer);
+    B.Add(E::OnOutput,"Panel","Cancel");
+    B.Link(0,1); B.Link(1,2,"Reached");
+    B.Link(2,3,"Then 1","Open"); B.Link(2,3,"Then 2");
+    B.Link(3,4); B.Link(4,5);
+    B.Link(6,7);
+    B.Link(7,1,"Then 1","Reset"); B.Link(7,3,"Then 2","Close"); B.Link(7,4,"Then 3","Reset");
+    B.Link(5,8); B.Link(9,8,"Out","Cancel"); B.Link(8,5);
+    FFlowIOPlan Plan;
+    B.Graph->Nodes[1].Threshold=0;
+    TestFalse(TEXT("Reject zero threshold"),B.Graph->Compile(Plan));
+    B.Graph->Nodes[1].Threshold=3;
+    auto* Door=Scene.Spawn("Door","Open");
+    int32 Opens=0;
+    Door->InputReceived.AddLambda([&](FName,const FFlowIOEvent&){++Opens;});
+    auto* Panel=Scene.Spawn("Panel",NAME_None,B.Graph->Nodes[0].Port);
+    Panel->Outputs.Add(B.Graph->Nodes[6].Port);
+    Panel->Outputs.Add(B.Graph->Nodes[9].Port);
+    auto Start=[&]{
+        auto* R=Scene.World->SpawnActor<AFlowIOGraphActor>(); R->Graph=B.Graph;
+        R->SetTracing(true);
+        TestTrue(TEXT("Starts"),R->Start());
+        return R;
+    };
+    auto Press=[&]{Panel->EmitOutput("Press",{});};
+    auto* First=Start();
+    Press();Press();
+    auto* Second=Start();
+    TestEqual(TEXT("Closed before three"),Opens,0);
+    Press();
+    TestEqual(TEXT("Sequence opens gate before entering"),Opens,1);
+    Press();Press();Press();
+    TestEqual(TEXT("Instances independent and latched"),Opens,2);
+    TestEqual(TEXT("Timer pending"),First->GetWaiting().Num(),1);
+    Panel->EmitOutput("Reset",{});
+    Press();Press();Press();
+    TestEqual(TEXT("Reset all controls"),Opens,4);
+    TestEqual(TEXT("Restarts replace timer"),First->GetWaiting().Num(),1);
+    Panel->EmitOutput("Cancel",{});
+    TestTrue(TEXT("Cancel clears timers"),First->GetWaiting().IsEmpty() && Second->GetWaiting().IsEmpty());
+    Panel->EmitOutput("Reset",{});
+    Press();Press();Press();
+    First->Stop(); Second->Stop();
+    TestTrue(TEXT("Stop clears timers"),First->GetWaiting().IsEmpty() && Second->GetWaiting().IsEmpty());
+    return true;
+}
+
+
+namespace FlowIOTests
+{
+    class FWaitCheck : public IAutomationLatentCommand
+    {
+        FTestWorld Scene;
+        FAutomationTestBase* Test;
+        uint64 Frame=GFrameCounter;
+        TArray<FName> Outcomes;
+    public:
+        explicit FWaitCheck(FAutomationTestBase* T) : Test(T)
+        {
+            FBuilder B;
+            B.Add(E::OnOutput,"Panel","Start");
+            B.Add(E::WaitForOutput,"Doors","Opened").WaitMode=EFlowIOWait::All;
+            B.Add(E::CallInput,"Doors","Open");
+            B.Link(0,1); B.Link(1,2,"Armed");
+            auto* Probe=Scene.Spawn("Probe");
+            for (FName Exit : TArray<FName>{"Completed","Lost","Timeout","Empty"})
+            {
+                Probe->Inputs.AddDefaulted_GetRef().Id=Exit;
+                B.Add(E::CallInput,"Probe",Exit);
+                B.Link(1,B.Graph->Nodes.Num()-1,Exit);
+            }
+            B.Add(E::OnOutput,"Panel","Abort");
+            B.Link(7,1,"Out","Cancel");
+            Probe->InputReceived.AddLambda([this](FName Name,const FFlowIOEvent&){ Outcomes.Add(Name); });
+            auto* Panel=Scene.Spawn("Panel",NAME_None,B.Graph->Nodes[0].Port);
+            Panel->Outputs.Add(B.Graph->Nodes[7].Port);
+            auto* R=Scene.World->SpawnActor<AFlowIOGraphActor>();
+            R->Graph=B.Graph;
+            R->SetTracing(true);
+            Test->TestTrue(TEXT("Wait compiles"),R->Start());
+            auto Press=[&]{Panel->EmitOutput("Start",{});};
+            Press();
+            Test->TestTrue(TEXT("Empty group"),Outcomes==TArray<FName>{"Empty"});
+            auto* A=Scene.Spawn("Doors","Open",B.Graph->Nodes[1].Port);
+            auto* C=Scene.Spawn("Doors","Open",B.Graph->Nodes[1].Port);
+            A->InputReceived.AddLambda([A](FName,const FFlowIOEvent&){
+                A->EmitOutput("Opened",{}); A->EmitOutput("Opened",{});
+            });
+            Press();
+            auto* Late=Scene.Spawn("Doors","Open",B.Graph->Nodes[1].Port);
+            Late->EmitOutput("Opened",{});
+            Test->TestEqual(TEXT("Duplicate and late source ignored"),Outcomes.Num(),1);
+            C->EmitOutput("Opened",{});
+            Test->TestEqual(TEXT("Immediate reply was retained"),Outcomes.Last(),FName("Completed"));
+            Press();
+            C->GetOwner()->Destroy();
+            Test->TestEqual(TEXT("Missing member fails All"),Outcomes.Last(),FName("Lost"));
+            Press();
+            Panel->EmitOutput("Abort",{});
+            Late->EmitOutput("Opened",{});
+            Test->TestEqual(TEXT("Cancelled wait is silent"),Outcomes.Num(),3);
+            Press();
+            R->Stop();
+            B.Graph->Nodes[1].WaitMode=EFlowIOWait::Any;
+            R->Start();
+            Press();
+            Test->TestTrue(TEXT("First synchronous reply completes Any"),Outcomes.Num()==4 && Outcomes.Last()=="Completed");
+            A->InputReceived.Clear();
+            Press();
+            Scene.World->GetTimerManager().Tick(0);
+        }
+        bool Update() override
+        {
+            if (Frame==GFrameCounter) return false;
+            Scene.World->GetTimerManager().Tick(2);
+            Test->TestTrue(TEXT("Exactly one live timeout"),Outcomes.Num()==5 && Outcomes.Last()=="Timeout");
+            return true;
+        }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOWaitTest,"FlowIO.Graph.WaitForOutput",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOWaitTest::RunTest(const FString&)
+{
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOTests::FWaitCheck(this));
+    return true;
+}
+
+
+namespace FlowIOTests
+{
+    class FRoomCheck : public IAutomationLatentCommand
+    {
+        FTestWorld Scene;
+        FAutomationTestBase* Test;
+        uint64 Frame=GFrameCounter;
+        TArray<FString> Calls, Returns;
+        TWeakObjectPtr<AFlowIOGraphActor> Cancelled;
+        TWeakObjectPtr<UFlowIOComponent> Silent;
+    public:
+        explicit FRoomCheck(FAutomationTestBase* T) : Test(T)
+        {
+            FBuilder Room;
+            Room.Add(E::Entry).Port.Fields.Add("Label",EFlowIOType::String);
+            Room.Add(E::Timer).Seconds=.1f;
+            Room.Add(E::WaitForOutput,"Door","Opened").Seconds=2;
+            Room.Add(E::CallInput,"Door","Open").Port.Fields.Add("Label",EFlowIOType::String);
+            Room.Add(E::Return).Port.Fields.Add("Receipt",EFlowIOType::String);
+            Room.Link(0,1); Room.Link(1,2);
+            Room.Link(2,3,"Armed"); Room.Link(2,4,"Completed");
+            Room.Link(0,3,"Label","Label"); Room.Link(0,4,"Label","Receipt");
+
+            FBuilder Parent;
+            Parent.Add(E::OnOutput,"Switch","Start");
+            Parent.Add(E::Counter).Threshold=1;
+            Parent.Add(E::CallSubgraph).Subgraph=Room.Graph;
+            Parent.Add(E::CallInput,"Log","Show").Port.Fields.Add("Receipt",EFlowIOType::String);
+            Parent.Link(0,1); Parent.Link(1,2,"Reached"); Parent.Link(2,3); Parent.Link(2,3,"Receipt","Receipt");
+            FFlowIOPlan Plan;
+            Room.Add(E::CallSubgraph).Subgraph=Parent.Graph;
+            Test->TestTrue(TEXT("A-B-A rejected"),!Parent.Graph->Compile(Plan) && Plan.Error.Contains("Recursive"));
+            Room.Graph->Nodes.Pop();
+            Parent.Graph->Links[2].Output="Timeout";
+            Test->TestFalse(TEXT("Timeout cannot consume return data"),Parent.Graph->Compile(Plan));
+            Parent.Graph->Links[2].Output="Out";
+            auto* Probe=Scene.Spawn("Log","Show");
+            Probe->Inputs[0].Fields=Parent.Graph->Nodes[3].Port.Fields;
+            Probe->InputReceived.AddLambda([this](FName,const FFlowIOEvent& Event){
+                Returns.Add(Event.Data.Fields["Receipt"].StringValue);
+            });
+            for (FString Name : {TEXT("West"),TEXT("East"),TEXT("Stopped"),TEXT("Silent")})
+            {
+                auto* Door=Scene.Spawn(FName(*Name),"Open",Room.Graph->Nodes[2].Port);
+                Door->Inputs[0].Fields=Room.Graph->Nodes[3].Port.Fields;
+                Door->InputReceived.AddLambda([this,Door,Name](FName,const FFlowIOEvent& Event)
+                {
+                    Calls.Add(Name+TEXT("/")+Event.Data.Fields["Label"].StringValue);
+                    if (Name!=TEXT("Silent")) Door->EmitOutput("Opened",{});
+                });
+                auto& Call=Parent.Graph->Nodes[2];
+                Call.Roles.Add("Door",FName(*Name));
+                auto& Value=Call.Defaults.Add("Label");
+                Value.Type=EFlowIOType::String;
+                Value.StringValue=Name;
+                Parent.Graph->Nodes[0].TargetName=FName(*(Name+TEXT("Switch")));
+                auto* R=Scene.World->SpawnActor<AFlowIOGraphActor>();
+                R->Graph=Parent.Graph;
+                R->SetTracing(true);
+                if (!Test->TestTrue(TEXT("Start parent"),R->Start())) return;
+                Scene.Spawn(Parent.Graph->Nodes[0].TargetName,NAME_None,Parent.Graph->Nodes[0].Port)->EmitOutput("Start",{});
+                if (Name==TEXT("Stopped")) R->Stop();
+                if (Name==TEXT("Silent")) { Cancelled=R; Silent=Door; }
+            }
+            Test->TestTrue(TEXT("Timers have not fired"),Calls.IsEmpty());
+            Scene.World->GetTimerManager().Tick(0);
+        }
+        bool Update() override
+        {
+            if (Frame==GFrameCounter) return false;
+            Scene.World->GetTimerManager().Tick(.3f);
+            Calls.Sort(); Returns.Sort();
+            Test->TestTrue(TEXT("Scoped roles and parameters"),Calls==TArray<FString>{TEXT("East/East"),TEXT("Silent/Silent"),TEXT("West/West")});
+            Test->TestTrue(TEXT("Child results"),Returns==TArray<FString>{TEXT("East"),TEXT("West")});
+            if (Cancelled.IsValid() && Silent.IsValid())
+            {
+                Test->TestEqual(TEXT("Pending child"),Cancelled->GetWaiting().Num(),1);
+                Cancelled->Stop();
+                Silent->EmitOutput("Opened",{});
+                Test->TestTrue(TEXT("Parent stop cancels pending subscription"),Returns.Num()==2 && Cancelled->GetWaiting().IsEmpty());
+            }
+            return true;
+        }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIORooms,"FlowIO.Graph.SubgraphRooms",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIORooms::RunTest(const FString&)
+{
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOTests::FRoomCheck(this));
+    return true;
+}
+
 #endif

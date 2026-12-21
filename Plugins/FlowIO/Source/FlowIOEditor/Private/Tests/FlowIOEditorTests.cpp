@@ -91,6 +91,66 @@ namespace FlowIOExamples
         }
     }
 
+    static UFlowIOGraph* MakeAccessGraph(FString Name, UFlowIOGraph* Child)
+    {
+        const FString Path=TEXT("/Game/FlowIOExamples/")+Name;
+        const FString File=FPackageName::LongPackageNameToFilename(Path,FPackageName::GetAssetPackageExtension());
+        if (IFileManager::Get().FileExists(*File))
+            return LoadObject<UFlowIOGraph>(nullptr,*(Path+TEXT(".")+Name));
+        if (!FParse::Param(FCommandLine::Get(),TEXT("FlowIOCreateExamples"))) return nullptr;
+        auto* Package=CreatePackage(*Path);
+        auto* Graph=Create(Package,FName(*Name),RF_Public|RF_Standalone);
+        auto Add=[&](E Op,int X,int Y,FName Target=NAME_None,FName Port=NAME_None)->FFlowIONode&
+        {
+            auto& N=Graph->Nodes.AddDefaulted_GetRef();
+            N.Op=Op;
+            N.Position=FIntPoint(X,Y);
+            N.TargetName=Target;
+            N.Port.Id=Port;
+            return N;
+        };
+        auto Wire=[&](int A,int B,FName From="Out",FName To="In")
+        {
+            Graph->Links.Add({Graph->Nodes[A].Id,From,Graph->Nodes[B].Id,To});
+        };
+        if (!Child)
+        {
+            Add(E::Entry,0,200).Port.Fields.Add("Label",EFlowIOType::String);
+            auto& Wait=Add(E::WaitForOutput,280,-40,"Door","OnOpened");
+            Wait.WaitMode=EFlowIOWait::All;
+            Wait.Seconds=3;
+            Add(E::CallInput,672,-40,"Door","Open");
+            Add(E::Return,672,200).Port.Fields.Add("Confirmed",EFlowIOType::String);
+            Wire(0,1); Wire(1,2,"Armed"); Wire(1,3,"Completed"); Wire(0,3,"Label","Confirmed");
+        }
+        else
+        {
+            auto& V=Graph->Variables.AddDefaulted_GetRef();
+            V.Name="LastGroup";
+            V.Initial.Type=EFlowIOType::String;
+            Add(E::OnOutput,0,0,"MainButton","OnPressed");
+            Add(E::DoOnce,240,0);
+            auto& Call=Add(E::CallSubgraph,440,0);
+            Call.Subgraph=Child;
+            Call.Roles.Add("Door","FactoryDoors");
+            Call.CallTimeout=4;
+            auto& Label=Call.Defaults.Add("Label");
+            Label.Type=EFlowIOType::String;
+            Label.StringValue=TEXT("FactoryDoors");
+            Add(E::Set,776,0).Variable=V.Id;
+            Wire(0,1); Wire(1,2); Wire(2,3); Wire(2,3,"Confirmed","Value");
+        }
+        FSavePackageArgs Save;
+        Save.TopLevelFlags=RF_Public|RF_Standalone;
+        FFlowIOPlan Plan;
+        if (!Graph->Compile(Plan) || !UPackage::SavePackage(Package,Graph,*File,Save))
+        {
+            UE_LOG(LogTemp,Error,TEXT("Save failed %s %s"),*Name,*Plan.Error);
+            return nullptr;
+        }
+        return Graph;
+    }
+
     class FCapture : public IAutomationLatentCommand
     {
         TStrongObjectPtr<UFlowIOGraph> Graph;
@@ -149,7 +209,7 @@ namespace FlowIOExamples
                     .AutoCenter(EAutoCenter::None).SaneWindowPlacement(false)
                     .CreateTitleBar(false).UseOSWindowBorder(false).SizingRule(ESizingRule::FixedSize)[Workspace.ToSharedRef()];
                 FSlateApplication::Get().AddWindow(Window.ToSharedRef());
-                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint ? 2 : 0], true);
+                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" ? 1 : 0], true);
                 if (bBreakpoint) Workspace->ToggleBreakpoints();
                 Workspace->GraphView->ZoomToFit(false);
                 Start = FPlatformTime::Seconds();
@@ -266,6 +326,17 @@ bool FFlowIOAuthoringTest::RunTest(const FString& Parameters)
 {
     using namespace FlowIOExamples;
     const bool bCapture = FParse::Param(FCommandLine::Get(), TEXT("FlowIOCapture"));
+    if (auto* Doors=MakeAccessGraph(TEXT("FG_OpenGroup"),nullptr))
+    {
+        auto* Access=MakeAccessGraph(TEXT("FG_Access"),Doors);
+        FFlowIOPlan Compiled;
+        if (!TestTrue(TEXT("Access subgraph example"),Access && Access->Compile(Compiled))) return false;
+        if (bCapture)
+        {
+            ADD_LATENT_AUTOMATION_COMMAND(FCapture(Doors));
+            ADD_LATENT_AUTOMATION_COMMAND(FCapture(Access));
+        }
+    }
     for (bool bSquad : {false,true})
     {
         const FString Name = bSquad ? TEXT("FG_Squad") : TEXT("FG_Factory");
@@ -282,7 +353,7 @@ bool FFlowIOAuthoringTest::RunTest(const FString& Parameters)
         Canvas->Rebuild();
         FGraphContextMenuBuilder Menu(Canvas);
         Canvas->GetSchema()->GetGraphContextActions(Menu);
-        TestEqual(TEXT("Menu includes variable actions"), Menu.GetNumActions(), bSquad ? 10 : 8);
+        TestEqual(TEXT("Menu includes variable actions"), Menu.GetNumActions(), bSquad ? 18 : 16);
         Canvas->RefreshPins();
         TestEqual(TEXT("Reconstruct preserves wires"), Asset->Links.Num(), bSquad ? 9 : 2);
         auto* From = Canvas->Nodes[0]->FindPinChecked(FName("Out"));

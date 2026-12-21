@@ -44,10 +44,11 @@ TArray<FFlowIONode> FFlowIOScene::Endpoints(const AActor& Actor)
 bool FFlowIOScene::Matches(const UFlowIOComponent& C, const FFlowIONode& Node)
 {
     if (Node.TargetName != C.GetTargetName() || !C.HasValidPorts()) return false;
-    const auto& Ports = Node.IsEvent() ? C.Outputs : C.Inputs;
+    const auto& Ports = (Node.IsEvent() || Node.Op==EFlowIOOp::WaitForOutput) ? C.Outputs : C.Inputs;
     return Ports.ContainsByPredicate([&](const FFlowIOPort& Port)
     {
-        return Port.Id == Node.Port.Id && Port.Fields.OrderIndependentCompareEqual(Node.Port.Fields);
+        return Port.Id == Node.Port.Id && ((Node.Op==EFlowIOOp::WaitForOutput && Node.Port.Fields.IsEmpty()) ||
+            Port.Fields.OrderIndependentCompareEqual(Node.Port.Fields));
     });
 }
 
@@ -56,29 +57,53 @@ TArray<FFlowIOIssue> FFlowIOScene::Check(const UFlowIOGraph* Graph) const
     TArray<FFlowIOIssue> Result;
     if (!Graph) return { {FGuid(),TEXT("No FlowIO graph assigned"),true} };
     FFlowIOPlan Plan;
-    if (!Graph->Compile(Plan)) Result.Add({Plan.ErrorNode, Plan.Error, true});
-    for (const auto& Node : Graph->Nodes)
+    const bool bCompiled = Graph->Compile(Plan);
+    if (!bCompiled) Result.Add({Plan.ErrorNode, Plan.Error, true});
+    // A standalone subgraph has no caller to bind its roles. Check endpoints
+    // in the parent and focus the call site for errors in a nested graph.
+    if (Plan.Entry != INDEX_NONE) return Result;
+    TMap<const UFlowIOGraph*,TArray<TMap<FName,FName>>> Checked;
+    TFunction<void(const UFlowIOGraph*,const TMap<FName,FName>&,FGuid)> Visit;
+    Visit = [&](const UFlowIOGraph* Asset, const TMap<FName,FName>& Roles, FGuid Call)
     {
-        if ((!Node.IsEvent() && Node.Op != EFlowIOOp::CallInput) || Node.TargetName.IsNone() || Node.Port.Id.IsNone()) continue;
-        const FGroup* Group = Groups.Find(Node.TargetName);
-        const FString Endpoint = Node.TargetName.ToString() + TEXT(".") + Node.Port.Id.ToString();
-        int32 Matched = 0;
-        TArray<FString> Invalid;
-        if (Group)
+        auto& Seen = Checked.FindOrAdd(Asset);
+        if (Seen.ContainsByPredicate([&](const auto& Prior){ return Prior.OrderIndependentCompareEqual(Roles); })) return;
+        Seen.Add(Roles);
+        for (const auto& Rule : Asset->Nodes)
         {
-            for (const auto& Weak : *Group)
-                if (auto* C = Weak.Get())
-                {
-                    if (Matches(*C, Node)) ++Matched;
-                    else Invalid.Add(C->GetOwner()->GetActorLabel());
-                }
+            if (bCompiled && Rule.Op == EFlowIOOp::CallSubgraph)
+            {
+                auto Bindings = Rule.Roles;
+                for (auto& Pair : Bindings)
+                    if (auto* Bound = Roles.Find(Pair.Value)) Pair.Value = *Bound;
+                Visit(Rule.Subgraph.Get(), Bindings, Call.IsValid() ? Call : Rule.Id);
+                continue;
+            }
+            auto Node = Rule;
+            if (auto* Target = Roles.Find(Node.TargetName)) Node.TargetName = *Target;
+            if (Call.IsValid()) Node.Id = Call;
+            if ((!Node.IsEvent() && Node.Op != EFlowIOOp::CallInput && Node.Op != EFlowIOOp::WaitForOutput) || Node.TargetName.IsNone() || Node.Port.Id.IsNone()) continue;
+            const FGroup* Group = Groups.Find(Node.TargetName);
+            const FString Endpoint = Node.TargetName.ToString() + TEXT(".") + Node.Port.Id.ToString();
+            int32 Matched = 0;
+            TArray<FString> Invalid;
+            if (Group)
+            {
+                for (const auto& Weak : *Group)
+                    if (auto* C = Weak.Get())
+                    {
+                        if (Matches(*C, Node)) ++Matched;
+                        else Invalid.Add(C->GetOwner()->GetActorLabel());
+                    }
+            }
+            if (!Matched && Invalid.IsEmpty())
+                Result.Add({Node.Id, Endpoint + TEXT(" — no loaded actors. May be spawned later."), false});
+            if (Invalid.Num())
+                Result.Add({Node.Id, FString::Printf(TEXT("%s — %d/%d compatible. Check %s on %s"), *Endpoint, Matched,
+                    Matched + Invalid.Num(), (Node.IsEvent() || Node.Op==EFlowIOOp::WaitForOutput) ? TEXT("output") : TEXT("input"), *FString::Join(Invalid, TEXT(", "))), !Matched});
         }
-        if (!Matched && Invalid.IsEmpty())
-            Result.Add({Node.Id, Endpoint + TEXT(" — no loaded actors. May be spawned later."), false});
-        if (Invalid.Num())
-            Result.Add({Node.Id, FString::Printf(TEXT("%s — %d/%d compatible. Check %s on %s"), *Endpoint, Matched,
-                Matched + Invalid.Num(), Node.IsEvent() ? TEXT("output") : TEXT("input"), *FString::Join(Invalid, TEXT(", "))), !Matched});
-    }
+    };
+    Visit(Graph, {}, {});
     return Result;
 }
 

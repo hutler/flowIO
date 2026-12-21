@@ -11,7 +11,17 @@ namespace
 {
     bool Endpoint(const FFlowIONode& N)
     {
-        return N.IsEvent() || N.Op==EFlowIOOp::CallInput;
+        return N.IsEvent() || N.Op==EFlowIOOp::CallInput || N.Op==EFlowIOOp::WaitForOutput;
+    }
+
+    TArray<FName,TInlineAllocator<4>> Addresses(const FFlowIONode& N)
+    {
+        TArray<FName,TInlineAllocator<4>> Result;
+        if (Endpoint(N)) Result.Add(N.TargetName);
+        if (N.Op==EFlowIOOp::CallSubgraph)
+            for (const auto& Pair:N.Roles) Result.AddUnique(Pair.Value);
+        Result.Remove(NAME_None);
+        return Result;
     }
 }
 
@@ -41,7 +51,7 @@ void FFlowIOGroupPlan::Preview(const FFlowIORouteIndex& Index,const TArray<TWeak
     for (auto& Pair:Index.Groups) Existing.Add(Pair.Key);
     for (auto Weak:Index.Instances)
         if (Weak.IsValid() && Weak->Graph)
-            for (auto& N:Weak->Graph->Nodes) if (Endpoint(N)) Existing.Add(N.TargetName);
+            for (auto& N:Weak->Graph->Nodes) for (FName Id:Addresses(N)) Existing.Add(Id);
     bool Changed = Mode!=EMode::Copy;
     while (Changed)
     {
@@ -49,13 +59,16 @@ void FFlowIOGroupPlan::Preview(const FFlowIORouteIndex& Index,const TArray<TWeak
         for (auto Weak:Index.Instances)
         {
             if (!Weak.IsValid() || !Weak->Graph || Runners.Contains(Weak)) continue;
-            if (!Weak->Graph->Nodes.ContainsByPredicate([this](auto& N){return Endpoint(N) && Names.Contains(N.TargetName);})) continue;
+            if (!Weak->Graph->Nodes.ContainsByPredicate([this](const auto& N){
+                for (FName Id:Addresses(N)) if (Names.Contains(Id)) return true;
+                return false;
+            })) continue;
             Runners.Add(Weak);
             if (Mode==EMode::Independent)
                 for (auto& N:Weak->Graph->Nodes)
-                    if (Endpoint(N) && !Names.Contains(N.TargetName))
+                    for (FName Id:Addresses(N)) if (!Names.Contains(Id))
                     {
-                        Names.Add(N.TargetName,N.TargetName);
+                        Names.Add(Id,Id);
                         Changed=true;
                     }
         }
@@ -84,9 +97,9 @@ void FFlowIOGroupPlan::Preview(const FFlowIORouteIndex& Index,const TArray<TWeak
         auto* G=Weak->Graph.Get();
         TArray<FString> Refs;
         for (const auto& N:G->Nodes)
-            if (Endpoint(N) && Names.Contains(N.TargetName))
+            for (FName Id:Addresses(N)) if (Names.Contains(Id))
             {
-                Refs.Add(N.TargetName.ToString()+TEXT(".")+N.Port.Id.ToString());
+                Refs.Add(Id.ToString()+TEXT(".")+(Endpoint(N)?N.Port.Id.ToString():GetNameSafe(N.Subgraph.Get())));
                 Fingerprint+=N.Id.ToString();
             }
         Summary+=G->GetName()+TEXT("   →   local copy on ")+Weak->GetActorLabel()+TEXT("     /     ")+FString::Join(Refs,TEXT(", "))+TEXT("\n");
@@ -181,7 +194,10 @@ bool FFlowIOGroupPlan::Apply(FString& Reason,TArray<AActor*>& Result) const
             Local->ClearFlags(RF_Standalone | RF_Public | RF_Transient);
             Local->SetFlags(RF_Transactional);
             for (auto& N:Local->Nodes)
+            {
                 if (Endpoint(N)) if (auto* Mapped=Names.Find(N.TargetName)) N.TargetName=*Mapped;
+                for (auto& Pair:N.Roles) if (auto* Mapped=Names.Find(Pair.Value)) Pair.Value=*Mapped;
+            }
             Dest->Graph=Local;
             Dest->MarkPackageDirty();
         }

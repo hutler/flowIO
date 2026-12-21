@@ -7,8 +7,13 @@
 UENUM()
 enum class EFlowIOOp : uint8
 {
-    OnOutput, Listener, CallInput, Sequence, Delay, Branch, Get, Set, Compare, And
+    OnOutput, Listener, CallInput, Sequence, Delay, Branch, Get, Set, Compare, And,
+    Gate, Counter, DoOnce, Timer, WaitForOutput,
+    Entry, Return, CallSubgraph
 };
+
+UENUM()
+enum class EFlowIOWait : uint8 { Any, All };
 
 UENUM()
 enum class EFlowIOCompare : uint8
@@ -50,11 +55,20 @@ struct FLOWIO_API FFlowIONode
     UPROPERTY()
     EFlowIOOp Op = EFlowIOOp::OnOutput;
 
-    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput", EditConditionHides))
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput", EditConditionHides))
     FName TargetName;
 
-    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput", EditConditionHides))
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput || Op == EFlowIOOp::Entry || Op == EFlowIOOp::Return", EditConditionHides))
     FFlowIOPort Port;
+
+    UPROPERTY(EditAnywhere, Category="Subgraph", meta=(EditCondition="Op == EFlowIOOp::CallSubgraph", EditConditionHides))
+    TObjectPtr<class UFlowIOGraph> Subgraph;
+
+    UPROPERTY(EditAnywhere, Category="Subgraph", meta=(EditCondition="Op == EFlowIOOp::CallSubgraph", EditConditionHides))
+    TMap<FName,FName> Roles;
+
+    UPROPERTY(EditAnywhere, Category="Subgraph", meta=(EditCondition="Op == EFlowIOOp::CallSubgraph", EditConditionHides, Units="s"))
+    float CallTimeout = 30.f;
 
     UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::Listener", EditConditionHides))
     TSubclassOf<UFlowIOListener> ListenerClass = UFlowIOListener::StaticClass();
@@ -62,8 +76,20 @@ struct FLOWIO_API FFlowIONode
     UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Sequence", EditConditionHides, ClampMin="2", ClampMax="32"))
     int32 Branches = 2;
 
-    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Delay", EditConditionHides, ClampMin="0", Units="s"))
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Delay || Op == EFlowIOOp::Timer || Op == EFlowIOOp::WaitForOutput", EditConditionHides, ClampMin="0", Units="s"))
     float Seconds = 1.f;
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Counter", EditConditionHides, ClampMin="1"))
+    int32 Threshold = 3;
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Gate", EditConditionHides))
+    bool bStartOpen = false;
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::WaitForOutput", EditConditionHides))
+    EFlowIOWait WaitMode = EFlowIOWait::Any;
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::WaitForOutput", EditConditionHides))
+    bool bOriginalSourceOnly = false;
 
     UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Compare", EditConditionHides))
     EFlowIOCompare Comparison = EFlowIOCompare::Greater;
@@ -106,9 +132,11 @@ struct FLOWIO_API FFlowIOLink
 struct FLOWIO_API FFlowIOPlan
 {
     using FSocket = TPair<int32, FName>;
-    TMap<FSocket, int32> Next;
+    TMap<FSocket, FSocket> Next;
     TMap<FSocket, FSocket> Sources;
     TArray<int32> Events;
+    int32 Entry = INDEX_NONE;
+    int32 Return = INDEX_NONE;
     FGuid ErrorNode;
     FString Error;
 };
@@ -156,6 +184,10 @@ public:
     const FFlowIOVariable* FindVariable(FGuid Id) const;
     bool Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink = nullptr) const;
     virtual void PostLoad() override;
+private:
+    bool CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink, TSet<const UFlowIOGraph*>& Visiting,
+                         TSet<const UFlowIOGraph*>& Checked) const;
+public:
     virtual void PostDuplicate(EDuplicateMode::Type Mode) override;
 #if WITH_EDITOR
     virtual void PostEditChangeProperty(FPropertyChangedEvent& Event) override;

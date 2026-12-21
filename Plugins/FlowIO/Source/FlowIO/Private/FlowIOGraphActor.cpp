@@ -27,6 +27,7 @@ namespace
         const FFlowIOPlan& Plan;
         const TMap<FGuid, FFlowIOValue>& Variables;
         const FFlowIOEvent& Event;
+        const TMap<FGuid,FFlowIOPayload>* Results;
         TMap<FSocket, FFlowIOValue> Cache;
 
         FFlowIOValue Read(int32 Index, FName Pin, EFlowIOType Type)
@@ -41,7 +42,12 @@ namespace
             if (const auto* Value = Cache.Find(*Source)) return *Value;
             const auto& N = Asset.Nodes[Source->Key];
             FFlowIOValue V;
-            if (N.IsEvent()) V = Event.Data.Fields.FindRef(Source->Value);
+            if (N.IsEvent() || N.Op == E::Entry) V = Event.Data.Fields.FindRef(Source->Value);
+            else if (N.Op == E::CallSubgraph)
+            {
+                if (auto* Payload = Results ? Results->Find(N.Id) : nullptr)
+                    V = Payload->Fields.FindRef(Source->Value);
+            }
             else if (N.Op == E::Get) V = Variables.FindRef(N.Variable);
             else if (N.Op == E::And)
             {
@@ -133,6 +139,39 @@ bool AFlowIOGraphActor::Start()
     Active = NewObject<UFlowIOGraph>(this, NAME_None, RF_Transient);
     Active->Nodes = Graph->Nodes;
     Active->Variables = Graph->Variables;
+#if WITH_EDITOR
+    // Freeze nested definitions too. A designer can change a child's signature
+    // while the caller is suspended. Preserve GUIDs for traces and bindings.
+    if (!Graph->GetTypedOuter<AFlowIOGraphActor>() || !Graph->HasAnyFlags(RF_Transient))
+    {
+        TMap<UFlowIOGraph*,UFlowIOGraph*> Copies;
+        TArray<UFlowIOGraph*> Pending{Active.Get()};
+        while (Pending.Num())
+        {
+            auto* Definition = Pending.Pop();
+            for (auto& Call : Definition->Nodes)
+            {
+                if (Call.Op != E::CallSubgraph) continue;
+                auto*& Copy = Copies.FindOrAdd(Call.Subgraph.Get());
+                if (!Copy)
+                {
+                    Copy = NewObject<UFlowIOGraph>(this, NAME_None, RF_Transient);
+                    Copy->Nodes = Call.Subgraph->Nodes;
+                    Copy->Links = Call.Subgraph->Links;
+                    Copy->Variables = Call.Subgraph->Variables;
+                    Pending.Add(Copy);
+                }
+                Call.Subgraph = Copy;
+            }
+        }
+    }
+#endif
+    for (auto& N : Active->Nodes)
+    {
+        if (const auto* Name = RoleBindings.Find(N.TargetName)) N.TargetName = *Name;
+        for (auto& Mapping : N.Roles)
+            if (const auto* Name = RoleBindings.Find(Mapping.Value)) Mapping.Value = *Name;
+    }
     for (const auto& Var : Active->Variables) Variables.Add(Var.Id, Var.Initial);
     WorldIO->RegistrationChanged.AddUObject(this, &ThisClass::RegistrationChanged);
     for (int32 I : Plan.Events)
@@ -167,6 +206,7 @@ void AFlowIOGraphActor::RegistrationChanged(UFlowIOComponent* Component, bool bA
         }
         return true;
     });
+    SourceRemoved(Component->GetOwner());
 }
 
 void AFlowIOGraphActor::Attach(int32 I, UFlowIOComponent* Component)
@@ -198,7 +238,12 @@ void AFlowIOGraphActor::Stop()
         if (auto* IO = World->GetSubsystem<UFlowIOWorldSubsystem>()) IO->RegistrationChanged.RemoveAll(this);
         for (auto& Timer : Timers) World->GetTimerManager().ClearTimer(Timer.Value);
     }
+    OnReturn = nullptr;
+    CancelChildren();
     Timers.Reset();
+    PendingOutputs.Reset();
+    State.Reset();
+    Restartable.Reset();
     Waiting.Reset();
     Queue.Reset();
     Variables.Reset();
@@ -232,13 +277,7 @@ void AFlowIOGraphActor::SetTracing(bool bEnabled)
 
 static FString ValueString(const FFlowIOValue& Value)
 {
-    switch (Value.Type)
-    {
-    case EFlowIOType::Bool: return Value.BoolValue ? TEXT("true") : TEXT("false");
-    case EFlowIOType::Integer: return LexToString(Value.IntValue);
-    case EFlowIOType::Float: return FString::SanitizeFloat(Value.FloatValue);
-    default: return Value.NameValue.ToString();
-    }
+    return Value.Display();
 }
 
 void AFlowIOGraphActor::Record(const FStep& Step, const FString& Info)
@@ -318,15 +357,18 @@ void AFlowIOGraphActor::Drain()
     Queue.Reset();
 }
 
+void AFlowIOGraphActor::Follow(const FStep& Step, FName Pin)
+{
+    if (const auto* Next = Plan.Next.Find(FFlowIOPlan::FSocket(Step.Index, Pin)))
+        Run({Next->Key, Step.Event, Active->Nodes[Step.Index].Id, Pin, Next->Value, Step.Results});
+}
+
 void AFlowIOGraphActor::Execute(const FStep& Step)
 {
     const int32 I = Step.Index;
     const auto& Node = Active->Nodes[I];
-    auto Follow = [&](FName Pin)
-    {
-        if (const int32* Next = Plan.Next.Find(FFlowIOPlan::FSocket(I, Pin))) Queue.Add({*Next, Step.Event, Node.Id, Pin});
-    };
-    FInputs Inputs{*Active, Plan, Variables, *Step.Event, {}};
+    auto Advance = [&](FName Pin) { Follow(Step, Pin); };
+    FInputs Inputs{*Active, Plan, Variables, *Step.Event, Step.Results.Get(), {}};
     switch (Node.Op)
     {
     case E::OnOutput:
@@ -341,26 +383,93 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
         break;
     case E::Sequence:
         if (bTracing) Record(Step, FString::Printf(TEXT("%d outputs"), Node.Branches));
-        for (int32 B = 0; B < Node.Branches; ++B) Follow(FFlowIONode::SequencePin(B));
+        for (int32 B = 0; B < Node.Branches; ++B) Advance(FFlowIONode::SequencePin(B));
         return;
     case E::Branch:
     {
         const bool bTrue = Inputs.Read(I, "Condition", EFlowIOType::Bool).BoolValue;
         if (bTracing) Record(Step, bTrue ? TEXT("True") : TEXT("False"));
-        Follow(bTrue ? "True" : "False");
+        Advance(bTrue ? "True" : "False");
         return;
     }
+    case E::Entry:
+        if (bTracing) Record(Step, TEXT("Entry"));
+        break;
+    case E::CallSubgraph:
+    {
+        FFlowIOPayload Arguments;
+        for (const auto& Pin : Node.Pins(*Active))
+            if (Pin.bInput && !Pin.bExec) Arguments.Fields.Add(Pin.Name, Inputs.Read(I, Pin.Name, Pin.Type));
+        CallChild(Step, MoveTemp(Arguments));
+        return;
+    }
+    case E::Return:
+    {
+        FFlowIOPayload Result;
+        for (const auto& Field : Node.Port.Fields)
+            Result.Fields.Add(Field.Key, Inputs.Read(I, Field.Key, Field.Value));
+        if (bTracing) Record(Step, TEXT("Return"));
+        auto Callback = MoveTemp(OnReturn);
+        if (Callback) Callback(Result);
+        return;
+    }
+    case E::WaitForOutput:
+        BeginWait(Step);
+        return;
+    case E::Gate:
+    {
+        int32& Open = State.FindOrAdd(Node.Id, Node.bStartOpen ? 1 : 0);
+        if (Step.Input == "Open") Open = 1;
+        if (Step.Input == "Close") Open = 0;
+        if (Step.Input == "Toggle") Open = !Open;
+        if (bTracing) Record(Step, Step.Input.ToString() + (Open ? TEXT("  /  open") : TEXT("  /  closed")));
+        if (Open && Step.Input == "In") Advance("Out");
+        return;
+    }
+    case E::DoOnce:
+    case E::Counter:
+    {
+        int32& Count = State.FindOrAdd(Node.Id);
+        const int32 Limit = Node.Op == E::Counter ? Node.Threshold : 1;
+        const bool Reset = Step.Input == "Reset";
+        const bool bAdvance = !Reset && Count < Limit;
+        if (Reset) Count = 0;
+        if (bAdvance) ++Count;
+        const bool Reached = bAdvance && Count == Limit;
+        if (bTracing) Record(Step, FString::Printf(TEXT("%d / %d    %s"), Count, Limit,
+            Reset ? TEXT("Reset") : Reached ? TEXT("Reached") : bAdvance ? TEXT("Counting") : TEXT("Waiting for reset")));
+        if (Reached) Advance(Node.Op == E::Counter ? "Reached" : "Out");
+        return;
+    }
+    case E::Timer:
+    {
+        uint64 Previous;
+        if (Restartable.RemoveAndCopyValue(Node.Id, Previous))
+        {
+            FTimerHandle Handle;
+            if (Timers.RemoveAndCopyValue(Previous, Handle)) GetWorldTimerManager().ClearTimer(Handle);
+            Waiting.Remove(Previous);
+        }
+        if (Step.Input == "Cancel")
+        {
+            if (bTracing) Record(Step, TEXT("Cancelled"));
+            return;
+        }
+    }
+    [[fallthrough]];
     case E::Delay:
         if (bTracing) Record(Step, FString::Printf(TEXT("%.2f s"), Node.Seconds));
         if (Node.Seconds > 0)
         {
-            if (const int32* Next = Plan.Next.Find(FFlowIOPlan::FSocket(I, "Out")))
+            if (const auto* Next = Plan.Next.Find(FFlowIOPlan::FSocket(I, "Out")))
             {
                 const uint64 Key = ++NextTimer;
-                FStep Resume{*Next, Step.Event, Node.Id, "Out"};
+                FStep Resume{Next->Key, Step.Event, Node.Id, "Out", Next->Value, Step.Results};
+                if (Node.Op == E::Timer) Restartable.Add(Node.Id, Key);
                 if (bTracing) Waiting.Add(Key,Node.Id);
                 auto Delegate = FTimerDelegate::CreateWeakLambda(this, [this, Key, Resume]()
                 {
+                    if (Restartable.FindRef(Resume.Previous) == Key) Restartable.Remove(Resume.Previous);
                     Waiting.Remove(Key);
                     if (Timers.Remove(Key) && Active) Run(Resume);
                 });
@@ -400,5 +509,5 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
     }
     default: break;
     }
-    Follow("Out");
+    Advance("Out");
 }
