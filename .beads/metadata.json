@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "FlowIO",
+  "project_id": "68aee1a4-99e5-4ec3-a6fc-faaef36a63e4"
+}

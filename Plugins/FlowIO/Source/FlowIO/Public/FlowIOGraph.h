@@ -1,0 +1,163 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "FlowIOListener.h"
+#include "FlowIOGraph.generated.h"
+
+UENUM()
+enum class EFlowIOOp : uint8
+{
+    OnOutput, Listener, CallInput, Sequence, Delay, Branch, Get, Set, Compare, And
+};
+
+UENUM()
+enum class EFlowIOCompare : uint8
+{
+    Equal, NotEqual, Greater, GreaterEqual, Less, LessEqual
+};
+
+USTRUCT()
+struct FLOWIO_API FFlowIOVariable
+{
+    GENERATED_BODY()
+
+    UPROPERTY(meta=(IgnoreForMemberInitializationTest))
+    FGuid Id = FGuid::NewGuid();
+
+    UPROPERTY(EditAnywhere, Category="Variable")
+    FName Name;
+
+    UPROPERTY(EditAnywhere, Category="Variable")
+    FFlowIOValue Initial;
+};
+
+struct FLOWIO_API FFlowIOPin
+{
+    FName Name;
+    bool bInput;
+    bool bExec;
+    EFlowIOType Type = EFlowIOType::Bool;
+};
+
+USTRUCT()
+struct FLOWIO_API FFlowIONode
+{
+    GENERATED_BODY()
+
+    UPROPERTY(meta=(IgnoreForMemberInitializationTest))
+    FGuid Id = FGuid::NewGuid();
+
+    UPROPERTY()
+    EFlowIOOp Op = EFlowIOOp::OnOutput;
+
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput", EditConditionHides))
+    FName TargetName;
+
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput", EditConditionHides))
+    FFlowIOPort Port;
+
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::Listener", EditConditionHides))
+    TSubclassOf<UFlowIOListener> ListenerClass = UFlowIOListener::StaticClass();
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Sequence", EditConditionHides, ClampMin="2", ClampMax="32"))
+    int32 Branches = 2;
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Delay", EditConditionHides, ClampMin="0", Units="s"))
+    float Seconds = 1.f;
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Compare", EditConditionHides))
+    EFlowIOCompare Comparison = EFlowIOCompare::Greater;
+
+    UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Compare", EditConditionHides))
+    bool bUseFloat = false;
+
+    UPROPERTY()
+    FGuid Variable;
+
+    UPROPERTY()
+    TMap<FName, FFlowIOValue> Defaults;
+
+#if WITH_EDITORONLY_DATA
+    UPROPERTY()
+    FIntPoint Position = FIntPoint::ZeroValue;
+#endif
+
+    bool IsEvent() const { return Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener; }
+    TArray<FFlowIOPin> Pins(const class UFlowIOGraph& Asset) const;
+    static FName SequencePin(int32 Index);
+};
+
+USTRUCT()
+struct FLOWIO_API FFlowIOLink
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    FGuid From;
+    UPROPERTY()
+    FName Output;
+    UPROPERTY()
+    FGuid To;
+    UPROPERTY()
+    FName Input;
+};
+
+// Generated on demand. Indices always refer to the same immutable graph snapshot.
+struct FLOWIO_API FFlowIOPlan
+{
+    using FSocket = TPair<int32, FName>;
+    TMap<FSocket, int32> Next;
+    TMap<FSocket, FSocket> Sources;
+    TArray<int32> Events;
+    FGuid ErrorNode;
+    FString Error;
+};
+
+// Editor-only layout data. No dependency on UnrealEd in the game module.
+USTRUCT()
+struct FLOWIO_API FFlowIOComment
+{
+    GENERATED_BODY()
+    UPROPERTY() FGuid Id;
+    UPROPERTY() FString Text;
+    UPROPERTY() FText Details;
+    UPROPERTY() FIntPoint Position = FIntPoint::ZeroValue;
+    UPROPERTY() FIntPoint Size = FIntPoint(440,240);
+    UPROPERTY() FLinearColor Color = FLinearColor(.07f,.27f,.32f,1);
+    UPROPERTY() int32 FontSize = 18;
+    UPROPERTY() bool bMoveGroup = true;
+    UPROPERTY() bool bShowBubble = false;
+    UPROPERTY() bool bTintBubble = false;
+};
+
+UCLASS(BlueprintType)
+class FLOWIO_API UFlowIOGraph : public UObject
+{
+    GENERATED_BODY()
+
+public:
+    UPROPERTY()
+    int32 FormatVersion = 1;
+
+    UPROPERTY(EditAnywhere, Category="Variables", meta=(TitleProperty="Name"))
+    TArray<FFlowIOVariable> Variables;
+
+    UPROPERTY()
+    TArray<FFlowIONode> Nodes;
+
+    UPROPERTY()
+    TArray<FFlowIOLink> Links;
+
+#if WITH_EDITORONLY_DATA
+    UPROPERTY()
+    TArray<FFlowIOComment> Comments;
+#endif
+
+    const FFlowIOVariable* FindVariable(FGuid Id) const;
+    bool Compile(FFlowIOPlan& Plan, const FFlowIOLink* PreviewLink = nullptr) const;
+    virtual void PostLoad() override;
+    virtual void PostDuplicate(EDuplicateMode::Type Mode) override;
+#if WITH_EDITOR
+    virtual void PostEditChangeProperty(FPropertyChangedEvent& Event) override;
+#endif
+};

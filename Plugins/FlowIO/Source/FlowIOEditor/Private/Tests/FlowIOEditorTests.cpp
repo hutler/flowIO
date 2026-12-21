@@ -1,0 +1,369 @@
+#if WITH_DEV_AUTOMATION_TESTS
+#include "FlowIOAssetEditor.h"
+#include "FlowIOGraphActor.h"
+#include "FlowIOComponent.h"
+#include "EngineUtils.h"
+#include "Tests/AutomationEditorCommon.h"
+#include "Settings/LevelEditorPlaySettings.h"
+#include "PlayInEditorDataTypes.h"
+#include "Engine/Engine.h"
+#include "SFlowIOWorkspace.h"
+#include "EdGraph/EdGraphPin.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/PackageName.h"
+#include "Misc/FileHelper.h"
+#include "UObject/SavePackage.h"
+#include "ImageUtils.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Widgets/SWindow.h"
+#include "Editor.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "ScopedTransaction.h"
+
+namespace FlowIOExamples
+{
+    using E = EFlowIOOp;
+
+    static UFlowIOGraph* Create(UObject* Outer, FName Name, EObjectFlags Flags)
+    {
+        auto* Factory = NewObject<UFlowIOGraphFactory>();
+        return CastChecked<UFlowIOGraph>(Factory->FactoryCreateNew(UFlowIOGraph::StaticClass(), Outer, Name, Flags, nullptr, GWarn));
+    }
+
+    static void Populate(UFlowIOGraph& Asset, bool bSquad)
+    {
+        auto* Canvas = NewObject<UFlowIOEdGraph>(&Asset, NAME_None, RF_Transient);
+        Canvas->Schema = UFlowIOSchema::StaticClass();
+        auto Add = [&](E Op, float X, float Y, FName Target = NAME_None, FName Port = NAME_None)
+        {
+            FFlowIONode Spec;
+            Spec.Op = Op;
+            Spec.TargetName = Target;
+            Spec.Port.Id = Port;
+            if (Op == E::Listener)
+            {
+                Spec.Port.Fields.Add("PreviousCount", EFlowIOType::Integer);
+                Spec.Port.Fields.Add("CurrentCount", EFlowIOType::Integer);
+            }
+            if (Op == E::Get) Spec.Variable = Asset.Variables[0].Id;
+            return Canvas->AddRule(Spec, FVector2f(X,Y));
+        };
+        auto Wire = [&](UEdGraphNode* From, FName Output, UEdGraphNode* To, FName Input)
+        {
+            auto* A = From->FindPinChecked(Output, EGPD_Output);
+            auto* B = To->FindPinChecked(Input, EGPD_Input);
+            if (!Canvas->GetSchema()->TryCreateConnection(A,B))
+                UE_LOG(LogTemp, Error, TEXT("Failed to connect %s to %s"), *Output.ToString(), *Input.ToString());
+        };
+        if (!bSquad)
+        {
+            auto* Button = Add(E::OnOutput, 0, 0, "MainButton", "OnPressed");
+            auto* Delay = Add(E::Delay, 320, 0);
+            auto* Door = Add(E::CallInput, 560, 0, "FactoryDoors", "Open");
+            Wire(Button, "Out", Delay, "In");
+            Wire(Delay, "Out", Door, "In");
+        }
+        else
+        {
+            auto& Var = Asset.Variables.AddDefaulted_GetRef();
+            Var.Name = "ReinforcementThreshold";
+            Var.Initial.Type = EFlowIOType::Integer;
+            Var.Initial.IntValue = 2;
+            auto* Source = Add(E::Listener, 0, 0, "Alpha", "OnMemberCountChanged");
+            auto* Branch = Add(E::Branch, 800, 0);
+            auto* Spawn = Add(E::CallInput, 1040, 0, "Backup", "Spawn");
+            auto* Value = Add(E::Get, 0, 400);
+            auto* Before = Add(E::Compare, 368, 400);
+            auto* After = Add(E::Compare, 368, 176);
+            Before->Rule.Comparison = EFlowIOCompare::Greater;
+            After->Rule.Comparison = EFlowIOCompare::LessEqual;
+            auto* Both = Add(E::And, 608, 224);
+            Wire(Source, "Out", Branch, "In");
+            Wire(Branch, "True", Spawn, "In");
+            Wire(Source, "PreviousCount", Before, "A");
+            Wire(Source, "CurrentCount", After, "A");
+            Wire(Value, "Value", Before, "B");
+            Wire(Value, "Value", After, "B");
+            Wire(After, "Result", Both, "A");
+            Wire(Before, "Result", Both, "B");
+            Wire(Both, "Result", Branch, "Condition");
+        }
+    }
+
+    class FCapture : public IAutomationLatentCommand
+    {
+        TStrongObjectPtr<UFlowIOGraph> Graph;
+        TSharedPtr<SWindow> Window;
+        TSharedPtr<SFlowIOWorkspace> Workspace;
+        double Start = 0;
+        bool bPIE;
+        bool bAnnotated;
+        bool bBreakpoint;
+        TSharedRef<int32> Deliveries = MakeShared<int32>(0);
+        TWeakObjectPtr<AFlowIOGraphActor> Debug, Peer;
+        double Requested = FPlatformTime::Seconds();
+    public:
+        explicit FCapture(UFlowIOGraph* Asset, bool bLive=false, bool bTools=false, bool bStop=false)
+            : Graph(Asset), bPIE(bLive), bAnnotated(bTools), bBreakpoint(bStop) {}
+        virtual bool Update() override
+        {
+            if (!Window)
+            {
+                if (bPIE)
+                {
+                    if (GEditor->PlayWorld && GEditor->PlayWorld->HasBegunPlay())
+                    {
+                        for (TActorIterator<AFlowIOGraphActor> It(GEditor->PlayWorld); It; ++It)
+                            if (It->Graph == Graph.Get()) Debug = *It;
+                    }
+                    if (Debug.IsValid())
+                        for (const FWorldContext& Context : GEngine->GetWorldContexts())
+                        {
+                            if (Context.WorldType != EWorldType::PIE || !Context.World() ||
+                                Context.World() == Debug->GetWorld() || !Context.World()->HasBegunPlay()) continue;
+                            for (TActorIterator<AFlowIOGraphActor> It(Context.World()); It; ++It)
+                                if (It->Graph == Graph.Get()) Peer = *It;
+                        }
+                    if (!Debug.IsValid() || !Peer.IsValid())
+                    {
+                        if (FPlatformTime::Seconds() - Requested < 30) return false;
+                        UE_LOG(LogTemp, Error, TEXT("PIE graph not found"));
+                        return true;
+                    }
+                }
+                if (bAnnotated)
+                {
+                    FFlowIOComment Comment;
+                    Comment.Text = TEXT("Reinforcement threshold");
+                    Comment.Position = FIntPoint(321,106);
+                    Comment.Size = FIntPoint(464,452);
+                    Comment.Color = FLinearColor(.07f,.29f,.30f);
+                    Comment.Id = FGuid::NewGuid();
+                    Graph->Comments.Add(Comment);
+                }
+                Workspace = SNew(SFlowIOWorkspace, Graph.Get());
+                if (bAnnotated) Workspace->FindInGraph(TEXT("reinforcement"));
+                Window = SNew(SWindow).ClientSize(FVector2f(1720, 832)).AdjustInitialSizeAndPositionForDPIScale(false)
+                    .AutoCenter(EAutoCenter::None).SaneWindowPlacement(false)
+                    .CreateTitleBar(false).UseOSWindowBorder(false).SizingRule(ESizingRule::FixedSize)[Workspace.ToSharedRef()];
+                FSlateApplication::Get().AddWindow(Window.ToSharedRef());
+                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint ? 2 : 0], true);
+                if (bBreakpoint) Workspace->ToggleBreakpoints();
+                Workspace->GraphView->ZoomToFit(false);
+                Start = FPlatformTime::Seconds();
+                if (bPIE)
+                {
+                    Peer->SetTracing(true);
+                    Workspace->SelectTrace(Debug.Get());
+                    for (TActorIterator<AActor> It(GEditor->PlayWorld); It; ++It)
+                        {
+                        auto* C = It->FindComponentByClass<UFlowIOComponent>();
+                        if (!C) continue;
+                        if (bBreakpoint && C->GetTargetName() == "FactoryDoors")
+                            C->InputReceived.AddLambda([Count=Deliveries](FName Port,const FFlowIOEvent&)
+                            {
+                                if (Port=="Open") ++*Count;
+                            });
+                        if (C->GetTargetName() == "MainButton" && Graph->GetFName() == "FG_Factory")
+                            C->EmitOutput("OnPressed", {}, GEditor->PlayWorld->GetFirstPlayerController());
+                        if (C->GetTargetName() == "Alpha" && Graph->GetFName() == "FG_Reinforcements")
+                        {
+                            FFlowIOPayload Data;
+                            FFlowIOValue Count;
+                            Count.Type = EFlowIOType::Integer;
+                            Count.IntValue = 3;
+                            Data.Fields.Add("PreviousCount", Count);
+                            Count.IntValue = 2;
+                            Data.Fields.Add("CurrentCount", Count);
+                            C->EmitOutput("OnMemberCountChanged", Data);
+                        }
+                    }
+                }
+                return false;
+            }
+            if (FPlatformTime::Seconds() - Start < 1.8) return false;
+            if (bPIE)
+            {
+                if (!Debug.IsValid()) { UE_LOG(LogTemp, Error, TEXT("Lost PIE actor")); return true; }
+                if (!Peer.IsValid() || Peer->GetTrace().Num()) UE_LOG(LogTemp, Error, TEXT("PIE world isolation failed"));
+                const auto& Trace = Debug->GetTrace();
+                if (Trace.Num() < 3 && FPlatformTime::Seconds() - Start < 10) return false;
+                const bool bDoors = Graph->GetFName() == "FG_Factory";
+                if (bBreakpoint)
+                {
+                    if (Trace.Num() != 3 || Debug->GetPausedNode() != Graph->Nodes[2].Id || *Deliveries != 0 ||
+                        !Trace.Last().Description.Contains("paused") || !Debug->GetWorld()->IsPaused())
+                        UE_LOG(LogTemp,Error,TEXT("Expected a suspended command before delivery"));
+                }
+                else if (Trace.Num() != (bDoors ? 3 : 5) || !Trace.Last().Description.Contains(bDoors ? "2/2 delivered" : "1/1 delivered") ||
+                    Trace[0].Chain != Trace.Last().Chain || Debug->GetWaiting().Num())
+                    UE_LOG(LogTemp, Error, TEXT("Unexpected PIE delivery trace"));
+            }
+            TArray<FColor> Pixels;
+            FIntVector Size;
+            if (FSlateApplication::Get().TakeScreenshot(Workspace.ToSharedRef(), Pixels, Size))
+            {
+                for (auto& P : Pixels) P.A = 255;
+                TArray64<uint8> Encoded;
+                FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, Encoded);
+                const FString Filename = FPaths::ProjectSavedDir() / TEXT("FlowIOCaptures") / (bBreakpoint ? FString(TEXT("FG_Breakpoint.png")) : bAnnotated ? FString(TEXT("FG_Tools.png")) : Graph->GetName() + (bPIE ? TEXT("_PIE.png") : TEXT(".png")));
+                if (!FFileHelper::SaveArrayToFile(Encoded, *Filename))
+                    UE_LOG(LogTemp, Error, TEXT("Cannot save %s"), *Filename);
+            }
+            else UE_LOG(LogTemp, Error, TEXT("Cannot capture FlowIO editor"));
+            if (bBreakpoint)
+            {
+                Workspace->ContinuePIE();
+                const auto& History = Debug->GetTrace();
+                if (Debug->GetPausedNode().IsValid() || *Deliveries != 2 || History.Num()!=4 ||
+                    History.Last().Chain != History[0].Chain || !History.Last().Description.Contains("2/2 delivered"))
+                    UE_LOG(LogTemp, Error, TEXT("Resume did not deliver exactly once per door"));
+                Workspace->ToggleBreakpoints();
+            }
+            if (Peer.IsValid()) Peer->SetTracing(false);
+            if (bPIE) Workspace->SelectTrace(nullptr);
+            Window->RequestDestroyWindow();
+            return true;
+        }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOTraceTest, "FlowIO.Editor.PIE",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFlowIOTraceTest::RunTest(const FString& Parameters)
+{
+    if (!FParse::Param(FCommandLine::Get(), TEXT("FlowIOCapture"))) return true;
+    auto* Asset = LoadObject<UFlowIOGraph>(nullptr, TEXT("/Game/FlowIOExamples/FG_Factory.FG_Factory"));
+    if (!Asset) return false;
+    FRequestPlaySessionParams Request;
+    Request.EditorPlaySettings = NewObject<ULevelEditorPlaySettings>();
+    Request.EditorPlaySettings->SetRunUnderOneProcess(true);
+    Request.EditorPlaySettings->SetPlayNetMode(EPlayNetMode::PIE_Standalone);
+    Request.EditorPlaySettings->SetPlayNumberOfClients(2);
+    Request.bAllowOnlineSubsystem = false;
+    GEditor->RequestPlaySession(Request);
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Asset,true));
+    auto* Guard = LoadObject<UFlowIOGraph>(nullptr, TEXT("/Game/FlowIOExamples/FG_Reinforcements.FG_Reinforcements"));
+    if (Guard) { ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Guard,true)); }
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Asset,true,false,true));
+    ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOAuthoringTest, "FlowIO.Editor.Authoring",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFlowIOAuthoringTest::RunTest(const FString& Parameters)
+{
+    using namespace FlowIOExamples;
+    const bool bCapture = FParse::Param(FCommandLine::Get(), TEXT("FlowIOCapture"));
+    for (bool bSquad : {false,true})
+    {
+        const FString Name = bSquad ? TEXT("FG_Squad") : TEXT("FG_Factory");
+        const FString Path = TEXT("/Game/FlowIOExamples/") + Name;
+        auto* Asset = Create(GetTransientPackage(), NAME_None, RF_Transient);
+        Populate(*Asset, bSquad);
+        FFlowIOPlan Plan;
+        TestTrue(TEXT("Factory graph compiles"), Asset->Compile(Plan));
+        TestEqual(TEXT("All edges stored"), Asset->Links.Num(), bSquad ? 9 : 2);
+        auto* Copy = DuplicateObject<UFlowIOGraph>(Asset, GetTransientPackage());
+        TestTrue(TEXT("Duplicate remapped"), Copy->Nodes[0].Id != Asset->Nodes[0].Id && Copy->Compile(Plan));
+        auto* Canvas = NewObject<UFlowIOEdGraph>(Asset, NAME_None, RF_Transient);
+        Canvas->Schema = UFlowIOSchema::StaticClass();
+        Canvas->Rebuild();
+        FGraphContextMenuBuilder Menu(Canvas);
+        Canvas->GetSchema()->GetGraphContextActions(Menu);
+        TestEqual(TEXT("Menu includes variable actions"), Menu.GetNumActions(), bSquad ? 10 : 8);
+        Canvas->RefreshPins();
+        TestEqual(TEXT("Reconstruct preserves wires"), Asset->Links.Num(), bSquad ? 9 : 2);
+        auto* From = Canvas->Nodes[0]->FindPinChecked(FName("Out"));
+        auto* To = Canvas->Nodes[1]->FindPinChecked(FName(bSquad ? "True" : "Out"));
+        TestFalse(TEXT("Output to output rejected"), Canvas->GetSchema()->TryCreateConnection(From, To));
+        if (bSquad)
+        {
+            Asset->Variables[0].Name = "Renamed";
+            Canvas->RefreshPins();
+            TestTrue(TEXT("Rename retains GUID"), Asset->Compile(Plan) && Asset->Links.Num() == 9);
+            Asset->Variables[0].Name = "ReinforcementThreshold";
+        }
+        // Exercise the same context action and default pin edits as the Slate UI.
+        auto* Added = Menu.GetSchemaAction(5)->PerformAction(Canvas, nullptr, FVector2f(123,456));
+        if (!TestNotNull(TEXT("Add Branch from menu"), Added)) return false;
+        auto* Condition = Added->FindPinChecked(FName("Condition"));
+        Canvas->GetSchema()->TrySetDefaultValue(*Condition, TEXT("true"));
+        TestTrue(TEXT("Inline default stored"), Asset->Nodes.Last().Defaults.FindRef("Condition").BoolValue);
+        TestTrue(TEXT("Location stored"), Asset->Nodes.Last().Position == FIntPoint(123,456));
+        const FString File = FPackageName::LongPackageNameToFilename(Path, FPackageName::GetAssetPackageExtension());
+        if (IFileManager::Get().FileExists(*File))
+        {
+            Asset = LoadObject<UFlowIOGraph>(nullptr, *(Path + TEXT(".") + Name));
+            if (!TestNotNull(TEXT("Load example"), Asset)) return false;
+            TestTrue(TEXT("Saved routes compile"), Asset->Compile(Plan));
+        }
+        else if (FParse::Param(FCommandLine::Get(), TEXT("FlowIOCreateExamples")))
+        {
+            auto* Package = CreatePackage(*Path);
+            Asset = Create(Package, FName(*Name), RF_Public | RF_Standalone);
+            Populate(*Asset, bSquad);
+            FSavePackageArgs Save;
+            Save.TopLevelFlags = RF_Public | RF_Standalone;
+            if (!TestTrue(TEXT("Save example"), UPackage::SavePackage(Package, Asset, *File, Save))) return false;
+        }
+        if (bCapture && !Asset->HasAnyFlags(RF_Transient))
+        {
+            auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+            if (!Editors->FindEditorForAsset(Asset, false))
+            {
+                const bool bDirty = Asset->GetPackage()->IsDirty();
+                TestTrue(TEXT("Open through UE asset definition"), Editors->OpenEditorForAsset(Asset, EToolkitMode::Standalone, nullptr, false));
+                if (auto* Instance = Editors->FindEditorForAsset(Asset, false))
+                    TestTrue(TEXT("Custom toolkit"), Instance->GetEditorName() == FName("FlowIOEditor"));
+                else AddError(TEXT("FlowIO editor not registered"));
+                TestTrue(TEXT("Opening preserves package dirty state"), bDirty == Asset->GetPackage()->IsDirty());
+                Editors->CloseAllEditorsForAsset(Asset);
+            }
+            ADD_LATENT_AUTOMATION_COMMAND(FCapture(Asset));
+            if (bSquad)
+            {
+                auto* Example = DuplicateObject<UFlowIOGraph>(Asset, GetTransientPackage(), TEXT("Squad_Overview"));
+                ADD_LATENT_AUTOMATION_COMMAND(FCapture(Example,false,true));
+            }
+        }
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOVariableTest, "FlowIO.Editor.VariableChanges",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFlowIOVariableTest::RunTest(const FString& Parameters)
+{
+    using namespace FlowIOExamples;
+    auto* Asset = Create(GetTransientPackage(), NAME_None, RF_Transactional | RF_Transient);
+    Populate(*Asset, true);
+    const FGuid VariableId = Asset->Variables[0].Id;
+    auto Workspace = SNew(SFlowIOWorkspace, Asset);
+    FFlowIOPlan Plan;
+    // Use the undo buffer only in the isolated command-line test process.
+    const bool bIsolated = FParse::Param(FCommandLine::Get(), TEXT("FlowIOCheckUndo"));
+    {
+        FScopedTransaction Transaction(NSLOCTEXT("FlowIO","TestRemove","FlowIO test remove variable"), bIsolated);
+        Asset->Modify();
+        Asset->Variables.Reset();
+        Workspace->Canvas->RefreshPins();
+    }
+    TestFalse(TEXT("Deleted variable invalidates Get"), Asset->Compile(Plan));
+    TestTrue(TEXT("Error identifies Get"), Plan.ErrorNode == Asset->Nodes[3].Id);
+    if (bIsolated)
+    {
+        GEditor->UndoTransaction();
+        if (!TestTrue(TEXT("Variable restored"), Asset->FindVariable(VariableId) != nullptr)) return false;
+        TestTrue(TEXT("Undo restores wiring"), Asset->Compile(Plan) && Asset->Links.Num() == 9);
+        Asset->Variables[0].Initial.Type = EFlowIOType::Bool;
+        Workspace->Canvas->RefreshPins();
+        TestEqual(TEXT("Type change disconnects incompatible pins"), Asset->Links.Num(), 7);
+    }
+    return true;
+}
+#endif

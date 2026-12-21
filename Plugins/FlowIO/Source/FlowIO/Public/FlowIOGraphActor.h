@@ -1,0 +1,109 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "FlowIOGraph.h"
+#include "GameFramework/Actor.h"
+#include "FlowIOGraphActor.generated.h"
+
+struct FLOWIO_API FFlowIOTraceEntry
+{
+    uint64 Serial;
+    double Time;
+    FGuid Chain, Node, Previous;
+    FName PreviousPin;
+    FString Action, Description;
+};
+
+UCLASS()
+class FLOWIO_API AFlowIOGraphActor : public AActor
+{
+    GENERATED_BODY()
+
+public:
+    AFlowIOGraphActor();
+
+#if WITH_EDITOR
+    DECLARE_MULTICAST_DELEGATE_OneParam(FMapCheck, AFlowIOGraphActor*);
+    static FMapCheck OnMapCheck;
+    DECLARE_MULTICAST_DELEGATE_ThreeParams(FBeforeNode, AFlowIOGraphActor*, FGuid, bool&);
+    static FBeforeNode BeforeNode;
+    FGuid GetPausedNode() const { return PausedNode; }
+    void ResumeBreakpoint();
+    virtual void CheckForErrors() override;
+#endif
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO")
+    TObjectPtr<UFlowIOGraph> Graph;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO")
+    bool bAutoStart = true;
+
+    UFUNCTION(BlueprintCallable, Category="FlowIO")
+    bool Start();
+
+    UFUNCTION(BlueprintCallable, Category="FlowIO")
+    void Stop();
+
+    UFUNCTION(BlueprintPure, Category="FlowIO")
+    bool ReadVariable(FName Name, FFlowIOValue& Value) const;
+
+    UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Transient, Category="FlowIO")
+    FString LastError;
+
+    void SetTracing(bool bEnabled);
+    bool IsTracing() const { return bTracing; }
+    const TArray<FFlowIOTraceEntry>& GetTrace() const { return Trace; }
+    const TMap<uint64, FGuid>& GetWaiting() const { return Waiting; }
+
+protected:
+    virtual void PostInitializeComponents() override;
+    virtual void BeginPlay() override;
+    virtual void EndPlay(const EEndPlayReason::Type Reason) override;
+
+private:
+    struct FStep
+    {
+        int32 Index;
+        TSharedPtr<const FFlowIOEvent> Event;
+        FGuid Previous;
+        FName PreviousPin;
+    };
+
+    UPROPERTY(Transient)
+    TObjectPtr<UFlowIOGraph> Active;
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UFlowIOListener>> Listeners;
+
+    struct FBinding
+    {
+        int32 Node;
+        TWeakObjectPtr<UFlowIOComponent> Source;
+        TWeakObjectPtr<UFlowIOListener> Listener;
+    };
+    TArray<FBinding> Bindings;
+    FFlowIOPlan Plan;
+    TMap<FGuid, FFlowIOValue> Variables;
+    TArray<FStep> Queue;
+    TMap<uint64, FTimerHandle> Timers;
+    uint64 NextTimer = 0;
+    uint64 Generation = 0;
+    bool bDraining = false;
+    FGuid CurrentChain;
+    bool bTracing = false;
+    TArray<FFlowIOTraceEntry> Trace;
+    TMap<uint64, FGuid> Waiting;
+    uint64 TraceSerial = 0;
+    void Record(const FStep& Step, const FString& Info);
+
+    void RegistrationChanged(UFlowIOComponent* Component, bool bAdded);
+    void Attach(int32 Index, UFlowIOComponent* Component);
+    void OnEvent(const FFlowIOEvent& Event, int32 Index);
+    void Run(FStep Step);
+    void Drain();
+#if WITH_EDITOR
+    FGuid PausedNode;
+    int32 PausedIndex = INDEX_NONE;
+#endif
+    void Execute(const FStep& Step);
+};
