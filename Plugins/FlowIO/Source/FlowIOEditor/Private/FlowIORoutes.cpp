@@ -31,12 +31,12 @@ void FFlowIORouteIndex::Build(UWorld* World)
         if (IsValid(It->Graph) && !It->IsActorBeingDestroyed()) Read(*It);
 }
 
-TArray<AActor*> FFlowIORouteIndex::Actors(FName Name, const FFlowIONode* Rule) const
+TArray<AActor*> FFlowIORouteIndex::Actors(FName Name, const FFlowIONode* Rule,TOptional<FName> Scope) const
 {
     TArray<AActor*> Result;
     if (const auto* Group = Groups.Find(Name))
         for (auto& Weak : *Group)
-            if (Weak.IsValid() && (!Rule || Matches(*Weak, *Rule))) Result.AddUnique(Weak->GetOwner());
+            if (Weak.IsValid() && (!Scope || Weak->GetScope()==*Scope) && (!Rule || Matches(*Weak, *Rule))) Result.AddUnique(Weak->GetOwner());
     return Result;
 }
 
@@ -80,6 +80,7 @@ void FFlowIORouteIndex::Read(AFlowIOGraphActor* Runner)
             Row.Target = *Command;
             Incoming.FindOrAdd(Command->TargetName).Add(Slot);
             Outgoing.FindOrAdd(Event.TargetName).Add(Slot);
+            if (Command->DeliveryMode != EFlowIODeliveryMode::Immediate) continue;
             // Any extra wire, even a data edge, makes this a graph-only route.
             if (Degree.FindRef(Event.Id)!=1 || Degree.FindRef(Id)!=1 || !Next.Contains(Event.Id)) continue;
             const auto* Mid = Nodes.FindRef(Next[Event.Id][0]);

@@ -72,6 +72,10 @@ struct FLOWIO_API FFlowIOPort
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO")
     TMap<FName, EFlowIOType> Fields;
 
+    // Opt in only for inputs that set a value and are safe to repeat.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO")
+    bool bIdempotent = false;
+
     bool Accepts(const FFlowIOPayload& Data) const
     {
         if (Id.IsNone() || Fields.Num() != Data.Fields.Num()) return false;
@@ -94,6 +98,9 @@ struct FLOWIO_API FFlowIOEvent
 
     UPROPERTY(BlueprintReadOnly, Category="FlowIO")
     FName SourceName;
+
+    UPROPERTY(BlueprintReadOnly, Category="FlowIO")
+    FName SourceScope;
 
     UPROPERTY(BlueprintReadOnly, Category="FlowIO")
     FName Output;

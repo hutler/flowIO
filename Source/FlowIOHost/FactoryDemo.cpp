@@ -42,6 +42,10 @@ AFactoryDoor::AFactoryDoor()
 {
     IO->SetTargetName("FactoryDoors");
     IO->Inputs.AddDefaulted_GetRef().Id = "Open";
+    auto& SetOpen = IO->Inputs.AddDefaulted_GetRef();
+    SetOpen.Id = "SetOpen";
+    SetOpen.bIdempotent = true;
+    SetOpen.Fields.Add("Open",EFlowIOType::Bool);
     IO->Outputs.AddDefaulted_GetRef().Id = "OnOpened";
     auto* Panel = CreateDefaultSubobject<UStaticMeshComponent>("Panel");
     Panel->SetupAttachment(RootComponent);
@@ -53,12 +57,22 @@ AFactoryDoor::AFactoryDoor()
 void AFactoryDoor::BeginPlay()
 {
     Super::BeginPlay();
+    // A streamed level can become visible again before GC destroys its actors.
+    IO->InputReceived.RemoveAll(this);
+    if (bOpen) Close();
+    Opens = 0;
     ClosedPosition = GetActorLocation();
     IO->InputReceived.AddUObject(this, &AFactoryDoor::Receive);
 }
 
 void AFactoryDoor::Receive(FName Port, const FFlowIOEvent& Event)
 {
+    if (Port == "SetOpen")
+    {
+        bOpen = Event.Data.Fields.FindChecked("Open").BoolValue;
+        SetActorLocation(ClosedPosition + FVector(0,0,bOpen ? 320 : 0));
+        return;
+    }
     if (Port != "Open") return;
     ++Opens;
     bOpen = true;

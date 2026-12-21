@@ -23,6 +23,9 @@ public:
     UFUNCTION(BlueprintCallable, Category="FlowIO")
     void StopListening();
 
+    UFUNCTION(BlueprintCallable, Category="FlowIO", meta=(WorldContext="WorldContextObject"))
+    bool ListenInScope(UObject* WorldContextObject, FName Scope, FName TargetName, FName Output);
+
     UPROPERTY(BlueprintAssignable, Category="FlowIO")
     FFlowIOOutput OnEvent;
 
@@ -36,6 +39,7 @@ protected:
 private:
     TWeakObjectPtr<UFlowIOComponent> Source;
     TWeakObjectPtr<UFlowIOWorldSubsystem> Registry;
+    FName BoundScope;
     FName Address;
     FName Port;
     FDelegateHandle Subscription;

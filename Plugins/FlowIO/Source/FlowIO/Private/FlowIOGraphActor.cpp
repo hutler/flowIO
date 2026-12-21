@@ -98,6 +98,17 @@ void AFlowIOGraphActor::BeginPlay()
 
 void AFlowIOGraphActor::EndPlay(const EEndPlayReason::Type Reason)
 {
+    if (Reason==EEndPlayReason::RemovedFromWorld && Active && !PersistentId.IsNone())
+    {
+        if (auto* IO=GetWorld()->GetSubsystem<UFlowIOWorldSubsystem>())
+        {
+            FFlowIORootSave Root;
+            Root.Identity={ActiveScope,PersistentId};
+            SaveFrame(Root);
+            const auto Identity=Root.Identity;
+            IO->Dormant.Add(Identity,MoveTemp(Root));
+        }
+    }
     Stop();
     Super::EndPlay(Reason);
 }
@@ -118,6 +129,11 @@ bool AFlowIOGraphActor::ReadVariable(FName Name, FFlowIOValue& Value) const
     return false;
 }
 
+FName AFlowIOGraphActor::GetScope() const
+{
+    return Active ? ActiveScope : UFlowIOWorldSubsystem::ResolveScope(this, Scope);
+}
+
 bool AFlowIOGraphActor::Start()
 {
     if (Active) return true;
@@ -126,6 +142,12 @@ bool AFlowIOGraphActor::Start()
     if (!Graph || !WorldIO)
     {
         LastError = TEXT("Missing FlowIO graph or world subsystem");
+        return false;
+    }
+    ActiveScope = GetScope();
+    if (ActiveScope == "LevelInstance")
+    {
+        LastError = TEXT("LevelInstance scope requires a standalone Level Instance");
         return false;
     }
     if (!Graph->Compile(Plan))
@@ -178,9 +200,12 @@ bool AFlowIOGraphActor::Start()
     {
         const auto& Node = Active->Nodes[I];
         if (Node.Op == E::OnOutput) Attach(I, nullptr);
-        else for (const auto& Weak : WorldIO->FindTargets(Node.TargetName))
+        else for (const auto& Weak : WorldIO->FindTargets(Node.TargetName, AddressScope(Node)))
             if (Weak.IsValid()) Attach(I, Weak.Get());
     }
+    FFlowIORootSave Root;
+    if (!PersistentId.IsNone() && WorldIO->Dormant.RemoveAndCopyValue({ActiveScope,PersistentId},Root))
+        RestoreFrame(Root,0);
     return true;
 }
 
@@ -189,10 +214,11 @@ void AFlowIOGraphActor::RegistrationChanged(UFlowIOComponent* Component, bool bA
     if (!Active) return;
     if (bAdded)
     {
+        if (PendingTargets.Num()) GetWorldTimerManager().SetTimerForNextTick(this,&ThisClass::RetryTargets);
         for (int32 I : Plan.Events)
         {
             const auto& N = Active->Nodes[I];
-            if (N.Op == E::Listener && N.TargetName == Component->GetTargetName()) Attach(I, Component);
+            if (N.Op == E::Listener && N.TargetName == Component->GetTargetName() && AddressScope(N) == Component->GetScope()) Attach(I, Component);
         }
         return;
     }
@@ -216,7 +242,7 @@ void AFlowIOGraphActor::Attach(int32 I, UFlowIOComponent* Component)
     UClass* Class = Component ? Node.ListenerClass.Get() : UFlowIOListener::StaticClass();
     UFlowIOListener* L = NewObject<UFlowIOListener>(this, Class);
     L->EventReceived.AddUObject(this, &ThisClass::OnEvent, I);
-    if (Component ? L->Listen(Component, Node.Port.Id) : L->ListenByName(this, Node.TargetName, Node.Port.Id))
+    if (Component ? L->Listen(Component, Node.Port.Id) : L->ListenInScope(this, AddressScope(Node), Node.TargetName, Node.Port.Id))
     {
         Listeners.Add(L);
         if (Component) Bindings.Add({I, Component, L});
@@ -241,6 +267,8 @@ void AFlowIOGraphActor::Stop()
     OnReturn = nullptr;
     CancelChildren();
     Timers.Reset();
+    PendingSteps.Reset();
+    PendingTargets.Reset();
     PendingOutputs.Reset();
     State.Reset();
     Restartable.Reset();
@@ -448,6 +476,7 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
         {
             FTimerHandle Handle;
             if (Timers.RemoveAndCopyValue(Previous, Handle)) GetWorldTimerManager().ClearTimer(Handle);
+            PendingSteps.Remove(Previous);
             Waiting.Remove(Previous);
         }
         if (Step.Input == "Cancel")
@@ -461,20 +490,7 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
         if (bTracing) Record(Step, FString::Printf(TEXT("%.2f s"), Node.Seconds));
         if (Node.Seconds > 0)
         {
-            if (const auto* Next = Plan.Next.Find(FFlowIOPlan::FSocket(I, "Out")))
-            {
-                const uint64 Key = ++NextTimer;
-                FStep Resume{Next->Key, Step.Event, Node.Id, "Out", Next->Value, Step.Results};
-                if (Node.Op == E::Timer) Restartable.Add(Node.Id, Key);
-                if (bTracing) Waiting.Add(Key,Node.Id);
-                auto Delegate = FTimerDelegate::CreateWeakLambda(this, [this, Key, Resume]()
-                {
-                    if (Restartable.FindRef(Resume.Previous) == Key) Restartable.Remove(Resume.Previous);
-                    Waiting.Remove(Key);
-                    if (Timers.Remove(Key) && Active) Run(Resume);
-                });
-                GetWorldTimerManager().SetTimer(Timers.Add(Key), Delegate, Node.Seconds, false);
-            }
+            ScheduleDelay(Step,Node.Seconds);
             return;
         }
         break;
@@ -488,10 +504,41 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
         Message.Data.Fields.Reset();
         for (const auto& Field : Node.Port.Fields)
             Message.Data.Fields.Add(Field.Key, Inputs.Read(I, Field.Key, Field.Value));
+        auto* Registry = GetWorld()->GetSubsystem<UFlowIOWorldSubsystem>();
+        if (Node.DeliveryMode == EFlowIODeliveryMode::WaitForTarget &&
+            !Registry->HasRecipient(AddressScope(Node),Node.TargetName,Node.Port.Id,Message.Data))
+        {
+            AwaitTarget(Step,Message.Data,Node.Lifetime);
+            return;
+        }
+        Deliver(Step,Message.Data);
+        return;
+    }
+    default: break;
+    }
+    Advance("Out");
+}
+
+void AFlowIOGraphActor::Deliver(const FStep& Step,const FFlowIOPayload& Data)
+{
+    const auto& Node = Active->Nodes[Step.Index];
+    FFlowIOEvent Message = *Step.Event;
+    Message.Data = Data;
+    if (Node.DeliveryMode == EFlowIODeliveryMode::RememberState)
+    {
+        const auto Epoch = Generation;
+        const bool Ok = GetWorld()->GetSubsystem<UFlowIOWorldSubsystem>()->Remember(
+            AddressScope(Node),Node.TargetName,Node.Port.Id,Message,Node.Lifetime);
+        if (Generation != Epoch) return;
+        if (!Ok) LastError = TEXT("State capacity or payload limit exceeded");
+        if (bTracing) Record(Step,Ok ? TEXT("State retained") : TEXT("State rejected"));
+    }
+    else
+    {
         const uint64 Before = Generation;
         auto* IO = GetWorld()->GetSubsystem<UFlowIOWorldSubsystem>();
         TArray<FString> Details;
-        const auto Delivery = IO->Dispatch(Node.TargetName, Node.Port.Id, Message, bTracing ? &Details : nullptr);
+        const auto Delivery = IO->Dispatch(Node.TargetName, Node.Port.Id, Message, bTracing ? &Details : nullptr, AddressScope(Node));
         if (Generation != Before) return;
         if (bTracing)
         {
@@ -505,9 +552,6 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
             LastError = FString::Printf(TEXT("%s.%s: %s (%d/%d)"), *Node.TargetName.ToString(),
                 *Node.Port.Id.ToString(), Delivery.Matched ? TEXT("Skipped") : TEXT("NoTargets"), Delivery.Delivered, Delivery.Matched);
         }
-        break;
     }
-    default: break;
-    }
-    Advance("Out");
+    Follow(Step,"Out");
 }

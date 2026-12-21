@@ -2,7 +2,8 @@
 #include "Engine/World.h"
 #include "TimerManager.h"
 
-void AFlowIOGraphActor::CallChild(const FStep& Step, FFlowIOPayload Arguments)
+void AFlowIOGraphActor::CallChild(const FStep& Step, FFlowIOPayload Arguments,
+    const FFlowIORootSave* Root,const FFlowIOPendingSave* Saved)
 {
     // Each activation owns its variables, queue, role mapping, listeners and timers.
     const auto Node = Active->Nodes[Step.Index];
@@ -23,6 +24,7 @@ void AFlowIOGraphActor::CallChild(const FStep& Step, FFlowIOPayload Arguments)
         Follow(Step, "Timeout");
         return;
     }
+    Child->Scope = ActiveScope;
     Child->Graph = Node.Subgraph;
     Child->RoleBindings = Node.Roles;
     if (!Child->Start() || Child->Plan.Entry == INDEX_NONE)
@@ -34,6 +36,7 @@ void AFlowIOGraphActor::CallChild(const FStep& Step, FFlowIOPayload Arguments)
     }
     const uint64 Key = ++NextTimer;
     ChildCalls.Add(Key, Child);
+    PendingSteps.Add(Key,Step);
     if (bTracing)
     {
         Waiting.Add(Key, Node.Id);
@@ -47,7 +50,13 @@ void AFlowIOGraphActor::CallChild(const FStep& Step, FFlowIOPayload Arguments)
     GetWorldTimerManager().SetTimer(Timers.Add(Key), FTimerDelegate::CreateWeakLambda(this, [this, Key, Step]
     {
         CompleteChild(Key, Step, nullptr);
-    }), Node.CallTimeout, false);
+    }), Saved ? Saved->Seconds : Node.CallTimeout, false);
+    if (Saved)
+    {
+        Child->RestoreFrame(*Root,Saved->Child);
+        if (!Child->LastError.IsEmpty()) LastError=Child->LastError;
+        return;
+    }
     auto Event = MakeShared<FFlowIOEvent>(*Step.Event);
     Event->Data = MoveTemp(Arguments);
     Child->Run({Child->Plan.Entry, Event, FGuid(), NAME_None});
@@ -59,6 +68,7 @@ void AFlowIOGraphActor::CompleteChild(uint64 Key, FStep Step, const FFlowIOPaylo
     if (!ChildCalls.RemoveAndCopyValue(Key, Child)) return;
     FTimerHandle Handle;
     if (Timers.RemoveAndCopyValue(Key, Handle)) GetWorldTimerManager().ClearTimer(Handle);
+    PendingSteps.Remove(Key);
     Waiting.Remove(Key);
     const uint64 Before = Generation;
     if (IsValid(Child))

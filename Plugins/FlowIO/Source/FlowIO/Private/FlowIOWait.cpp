@@ -4,7 +4,7 @@
 #include "Engine/World.h"
 #include "TimerManager.h"
 
-void AFlowIOGraphActor::BeginWait(const FStep& Step)
+void AFlowIOGraphActor::BeginWait(const FStep& Step,const FFlowIOPendingSave* Saved)
 {
     const auto& N = Active->Nodes[Step.Index];
     if (Step.Input == "Cancel")
@@ -19,7 +19,11 @@ void AFlowIOGraphActor::BeginWait(const FStep& Step)
     FPendingOutput Wait;
     Wait.Step = Step;
     auto* Registry = GetWorld()->GetSubsystem<UFlowIOWorldSubsystem>();
-    for (auto Weak : Registry->FindTargets(N.TargetName))
+    if (Saved)
+    {
+        for (auto Identity : Saved->Outstanding) Wait.Expected.Add(Identity);
+    }
+    else for (auto Weak : Registry->FindTargets(N.TargetName, AddressScope(N)))
     {
         if (!Weak.IsValid()) continue;
         auto* Actor = Weak->GetOwner();
@@ -28,7 +32,7 @@ void AFlowIOGraphActor::BeginWait(const FStep& Step)
         if (!N.Port.Fields.IsEmpty() && !N.Port.Fields.OrderIndependentCompareEqual(Port->Fields)) continue;
         Wait.Remaining.Add(Actor);
     }
-    if (Wait.Remaining.IsEmpty())
+    if (Wait.Remaining.IsEmpty() && Wait.Expected.IsEmpty())
     {
         if (bTracing) Record(Step, TEXT("Empty"));
         Follow(Step, "Empty");
@@ -40,11 +44,13 @@ void AFlowIOGraphActor::BeginWait(const FStep& Step)
     L->EventReceived.AddWeakLambda(this, [this, Key](const FFlowIOEvent& Event)
     {
         auto* Pending = PendingOutputs.Find(Key);
-        if (!Pending || !Event.Source.IsValid() || !Pending->Remaining.Remove(Event.Source)) return;
-        if (Pending->Remaining.IsEmpty() || Active->Nodes[Pending->Step.Index].WaitMode == EFlowIOWait::Any)
+        if (!Pending || !Event.Source.IsValid()) return;
+        if (!Pending->Remaining.Remove(Event.Source) &&
+            !Pending->Expected.Remove(UFlowIOWorldSubsystem::Identify(Event.Source.Get()))) return;
+        if ((Pending->Remaining.IsEmpty() && Pending->Expected.IsEmpty()) || Active->Nodes[Pending->Step.Index].WaitMode == EFlowIOWait::Any)
             FinishWait(Key, "Completed");
     });
-    if (!L->ListenByName(this, N.TargetName, N.Port.Id))
+    if (!L->ListenInScope(this, AddressScope(N), N.TargetName, N.Port.Id))
     {
         Follow(Step, "Lost");
         return;
@@ -56,13 +62,14 @@ void AFlowIOGraphActor::BeginWait(const FStep& Step)
         Waiting.Add(Key, N.Id);
         Record(Step, FString::Printf(TEXT("Armed   /   %d sources"), Wait.Remaining.Num()));
     }
+    PendingSteps.Add(Key,Step);
     PendingOutputs.Add(Key, MoveTemp(Wait));
     GetWorldTimerManager().SetTimer(Timers.Add(Key), FTimerDelegate::CreateWeakLambda(this, [this, Key]
     {
         FinishWait(Key, "Timeout");
-    }), N.Seconds, false);
+    }), Saved ? Saved->Seconds : N.Seconds, false);
     // Armed can immediately issue a command whose handler replies synchronously.
-    Follow(Step, "Armed");
+    if (!Saved) Follow(Step, "Armed");
 }
 
 void AFlowIOGraphActor::FinishWait(uint64 Key, FName Exit)
@@ -71,6 +78,7 @@ void AFlowIOGraphActor::FinishWait(uint64 Key, FName Exit)
     if (!PendingOutputs.RemoveAndCopyValue(Key, Wait)) return;
     FTimerHandle Handle;
     if (Timers.RemoveAndCopyValue(Key, Handle)) GetWorldTimerManager().ClearTimer(Handle);
+    PendingSteps.Remove(Key);
     Waiting.Remove(Key);
     if (auto* L = Wait.Subscription.Get())
     {
@@ -87,8 +95,8 @@ void AFlowIOGraphActor::SourceRemoved(AActor* Source)
     for (auto& Pair : PendingOutputs)
     {
         auto& Wait = Pair.Value;
-        if (Wait.Remaining.Remove(Source) &&
-            (Wait.Remaining.IsEmpty() || Active->Nodes[Wait.Step.Index].WaitMode == EFlowIOWait::All))
+        if ((Wait.Remaining.Remove(Source) || Wait.Expected.Remove(UFlowIOWorldSubsystem::Identify(Source))) &&
+            ((Wait.Remaining.IsEmpty() && Wait.Expected.IsEmpty()) || Active->Nodes[Wait.Step.Index].WaitMode == EFlowIOWait::All))
             Lost.Add(Pair.Key);
     }
     // A continuation can stop this actor or start a new wait.

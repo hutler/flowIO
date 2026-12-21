@@ -113,7 +113,21 @@ namespace FlowIOExamples
         {
             Graph->Links.Add({Graph->Nodes[A].Id,From,Graph->Nodes[B].Id,To});
         };
-        if (!Child)
+        if (Name == TEXT("FG_DoorState"))
+        {
+            Add(E::OnOutput,0,0,"MainButton","OnPressed");
+            auto& State=Add(E::CallInput,312,0,"FactoryDoors","SetOpen");
+            State.DeliveryMode=EFlowIODeliveryMode::RememberState;
+            State.Lifetime=300;
+            State.Port.bIdempotent=true;
+            State.Port.Fields.Add("Open",EFlowIOType::Bool);
+            State.Defaults.Add("Open").BoolValue=true;
+            auto& Wait=Add(E::CallInput,720,0,"SignalLight","Flash");
+            Wait.DeliveryMode=EFlowIODeliveryMode::WaitForTarget;
+            Wait.Lifetime=5;
+            Wire(0,1); Wire(1,2);
+        }
+        else if (!Child)
         {
             Add(E::Entry,0,200).Port.Fields.Add("Label",EFlowIOType::String);
             auto& Wait=Add(E::WaitForOutput,280,-40,"Door","OnOpened");
@@ -209,7 +223,7 @@ namespace FlowIOExamples
                     .AutoCenter(EAutoCenter::None).SaneWindowPlacement(false)
                     .CreateTitleBar(false).UseOSWindowBorder(false).SizingRule(ESizingRule::FixedSize)[Workspace.ToSharedRef()];
                 FSlateApplication::Get().AddWindow(Window.ToSharedRef());
-                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" ? 1 : 0], true);
+                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" || Graph->GetFName()=="FG_DoorState" ? 1 : 0], true);
                 if (bBreakpoint) Workspace->ToggleBreakpoints();
                 Workspace->GraphView->ZoomToFit(false);
                 Start = FPlatformTime::Seconds();
@@ -326,6 +340,12 @@ bool FFlowIOAuthoringTest::RunTest(const FString& Parameters)
 {
     using namespace FlowIOExamples;
     const bool bCapture = FParse::Param(FCommandLine::Get(), TEXT("FlowIOCapture"));
+    if (auto* State=MakeAccessGraph(TEXT("FG_DoorState"),nullptr))
+    {
+        FFlowIOPlan Plan;
+        TestTrue(TEXT("Door state graph"),State->Compile(Plan));
+        if (bCapture) { ADD_LATENT_AUTOMATION_COMMAND(FCapture(State)); }
+    }
     if (auto* Doors=MakeAccessGraph(TEXT("FG_OpenGroup"),nullptr))
     {
         auto* Access=MakeAccessGraph(TEXT("FG_Access"),Doors);

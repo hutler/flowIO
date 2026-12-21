@@ -42,5 +42,5 @@ private:
     EActiveTimerReturnType Update(double,float);
     void Render();
     TSharedRef<SWidget> Route(const FFlowIORoute& Row,bool bInput);
-    void Select(FName Name);
+    void Select(FName Name,TOptional<FName> Scope={});
 };

@@ -1,6 +1,8 @@
 #include "SFlowIORoutes.h"
 #include "Editor.h"
 #include "Selection.h"
+#include "LevelInstance/LevelInstanceInterface.h"
+#include "LevelInstance/LevelInstanceSubsystem.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
@@ -15,6 +17,19 @@
 
 namespace FlowRouteUI
 {
+    FString ScopeLabel(const FFlowIORoute& Row)
+    {
+        const auto* Runner=Row.Runner.Get();
+        if (!Runner || Runner->GetScope().IsNone()) return TEXT("World");
+        if (Runner->Scope=="LevelInstance")
+        {
+            if (auto* Levels=Runner->GetWorld()->GetSubsystem<ULevelInstanceSubsystem>())
+                if (auto* Instance=Levels->GetOwningLevelInstance(Runner->GetLevel()))
+                    if (const auto* Actor=Cast<AActor>(Instance)) return Actor->GetActorLabel();
+        }
+        return Runner->GetScope().ToString();
+    }
+
     const FLinearColor Mint(.14f,.88f,.73f), Coral(1,.38f,.34f), Gold(1,.69f,.24f);
     const FLinearColor Sub(.55f,.61f,.69f), Ink(.016f,.020f,.026f), Panel(.031f,.037f,.047f);
 
@@ -108,9 +123,9 @@ void SFlowIORoutes::Refresh()
     Render();
 }
 
-void SFlowIORoutes::Select(FName Name)
+void SFlowIORoutes::Select(FName Name,TOptional<FName> Scope)
 {
-    auto Actors=Index.Actors(Name);
+    auto Actors=Index.Actors(Name,nullptr,Scope);
     if (!Actors.Num() || GEditor->PlayWorld) return;
     GEditor->SelectNone(false,true);
     for (auto* A:Actors) GEditor->SelectActor(A,true,false);
@@ -121,23 +136,26 @@ void SFlowIORoutes::Select(FName Name)
 
 TSharedRef<SWidget> SFlowIORoutes::Route(const FFlowIORoute& Row,bool bInput)
 {
-    auto End = [this](const FFlowIONode& Node)
+    auto End = [this,&Row](const FFlowIONode& Node)
     {
-        int32 Count = Index.Actors(Node.TargetName,&Node).Num();
+        const auto Scope=Row.ScopeFor(Node);
+        int32 Count = Index.Actors(Node.TargetName,&Node,Scope).Num();
         auto Details = SNew(SVerticalBox)
             +SVerticalBox::Slot().AutoHeight()[Label(Node.TargetName.ToString(),FLinearColor::White,11,true)]
             +SVerticalBox::Slot().AutoHeight().Padding(0,3,0,0)
             [Label(Node.Port.Id.ToString() + FString::Printf(TEXT("    ·    %d %s"), Count,Count==1?TEXT("actor"):TEXT("actors")),Count ? (Node.IsEvent()?Coral:Mint) : Gold)];
         return SNew(SButton).ButtonStyle(FAppStyle::Get(),"SimpleButton").ContentPadding(FMargin(4))
             .ToolTipText(INVTEXT("Select this TargetName group in the level"))
-            .OnClicked_Lambda([this,Name=Node.TargetName]{ Select(Name);return FReply::Handled(); })[Details];
+            .OnClicked_Lambda([this,Name=Node.TargetName,Scope]{ Select(Name,Scope);return FReply::Handled(); })[Details];
     };
     auto Cells = SNew(SHorizontalBox)
         +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[End(Row.Source)]
         +SHorizontalBox::Slot().FillWidth(.74f).VAlign(VAlign_Center)[Label(Row.Description()+TEXT("    →"), Row.bSimple?Gold:Sub)]
         +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[End(Row.Target)]
         +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-        [Label(GetNameSafe(Row.Graph.Get()),Sub)]
+        [SNew(SVerticalBox)
+            +SVerticalBox::Slot().AutoHeight()[Label(GetNameSafe(Row.Graph.Get()),Sub)]
+            +SVerticalBox::Slot().AutoHeight()[Label(ScopeLabel(Row),Gold,9)]]
         +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
         [Action(TEXT("Open node"),[Row,bInput]{ FFlowIORouteIndex::Open(Row.Graph.Get(),bInput?Row.Target.Id:Row.Source.Id); })];
     if (Row.bSimple)
@@ -161,6 +179,11 @@ void SFlowIORoutes::Render()
     Body->ClearChildren();
     TSet<FName> Names;
     for (auto& Weak:Selection) if (!Address(Weak.Get()).IsNone()) Names.Add(Address(Weak.Get()));
+    TSet<FName> Scopes;
+    for (auto& Weak:Selection) if (Weak.IsValid())
+        if (auto* C=Weak->FindComponentByClass<UFlowIOComponent>()) Scopes.Add(C->GetScope());
+    TOptional<FName> SingleScope;
+    if (Scopes.Num()==1) SingleScope=Scopes.Array()[0];
     bool All = bAll || !Names.Num();
     FString Title = All ? TEXT("All level routes") : Selection.Num()==1 ?
         Selection[0]->GetActorLabel() : FString::Printf(TEXT("%d selected actors"),Selection.Num());
@@ -168,7 +191,7 @@ void SFlowIORoutes::Render()
     auto Summary = SNew(SHorizontalBox)
         +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[Label(Title,FLinearColor::White,15,true)]
         +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8,0)
-        [Label(FString::Printf(TEXT("%d groups    ·    %d graph actors"),Index.Groups.Num(),Index.Instances.Num()),Sub)]
+        [Label(FString::Printf(TEXT("%d target names    ·    %d graph actors"),Index.Groups.Num(),Index.Instances.Num()),Sub)]
         +SHorizontalBox::Slot().AutoWidth()[Action(bAll?TEXT("Follow selection"):TEXT("Show all"),[this]{ bAll=!bAll;Render(); })];
     Body->AddSlot().AutoHeight().Padding(2,2,2,10)[Summary];
     if (!All)
@@ -177,7 +200,7 @@ void SFlowIORoutes::Render()
         int32 Total=0;
         for (auto Name:Names)
         {
-            for (AActor* A:Index.Actors(Name))
+            for (AActor* A:Index.Actors(Name,nullptr,SingleScope))
             {
                 if (++Total>6) continue;
                 Members->AddSlot().AutoWidth().Padding(0,0,14,0)
@@ -189,7 +212,7 @@ void SFlowIORoutes::Render()
             +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0,0,20,0)
             [Label(FString::Printf(TEXT("GROUP   /   %d"), Total),Mint,9,true)]
             +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[Members];
-        if (Names.Num()==1) Line->AddSlot().AutoWidth()[Action(TEXT("Select group"),[this,N=Names.Array()[0]]{ Select(N); })];
+        if (Names.Num()==1) Line->AddSlot().AutoWidth()[Action(TEXT("Select group"),[this,N=Names.Array()[0],SingleScope]{ Select(N,SingleScope); })];
         Body->AddSlot().AutoHeight().Padding(0,0,0,5)[Box(FLinearColor(.018f,.068f,.072f),Line)];
     }
     TSet<int32> Shown;
@@ -205,8 +228,13 @@ void SFlowIORoutes::Render()
         {
             const auto& R=Index.Rows[I];
             if (!All && !Show.Contains(I)) continue;
+            const auto& Endpoint=In?R.Target:R.Source;
+            if (!All && !Selection.ContainsByPredicate([&](auto Weak){
+                auto* C=Weak.IsValid()?Weak->template FindComponentByClass<UFlowIOComponent>():nullptr;
+                return C && C->GetTargetName()==Endpoint.TargetName && C->GetScope()==R.ScopeFor(Endpoint);
+            })) continue;
             const FString Match=R.Source.TargetName.ToString()+TEXT(" ")+R.Source.Port.Id.ToString()+TEXT(" ")+
-                R.Target.TargetName.ToString()+TEXT(" ")+R.Target.Port.Id.ToString()+TEXT(" ")+GetNameSafe(R.Graph.Get());
+                R.Target.TargetName.ToString()+TEXT(" ")+R.Target.Port.Id.ToString()+TEXT(" ")+GetNameSafe(R.Graph.Get())+TEXT(" ")+R.ScopeFor(R.Target).ToString()+TEXT(" ")+ScopeLabel(R);
             if (Filter.IsEmpty() || Match.Contains(Filter)) Visible.Add(I);
         }
         Shown.Append(Visible);

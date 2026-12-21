@@ -105,7 +105,19 @@ void FFlowIOGroupPlan::Preview(const FFlowIORouteIndex& Index,const TArray<TWeak
         Summary+=G->GetName()+TEXT("   →   local copy on ")+Weak->GetActorLabel()+TEXT("     /     ")+FString::Join(Refs,TEXT(", "))+TEXT("\n");
         Fingerprint+=Weak->GetPathName()+G->GetPathName();
     }
-    for (auto Weak:Actors) Fingerprint+=Weak->GetPathName();
+    TSet<FName> Scopes;
+    for (auto Weak:Actors)
+    {
+        Fingerprint+=Weak->GetPathName();
+        auto* Component=Weak->FindComponentByClass<UFlowIOComponent>();
+        Scopes.Add(Component->GetScope());
+        if (Mode!=EMode::Rename && !Component->PersistentId.IsNone())
+            Error=TEXT("Copies need new persistent IDs. Duplicate the level instance instead.");
+    }
+    for (auto Weak:Runners) Scopes.Add(Weak->GetScope());
+    if (Mode!=EMode::Copy && Scopes.Num()>1)
+        Error=TEXT("Overlapping scopes. Edit the source level or use unique names.");
+
     Summary+=Mode==EMode::Copy ? TEXT("Copies join the existing groups. Original routes are unchanged.") :
         TEXT("Loaded actors only. Shared graph assets and unloaded maps stay unchanged. Save the level to keep local graphs.");
     Fingerprint+=Summary;

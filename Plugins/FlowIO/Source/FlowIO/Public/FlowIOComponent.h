@@ -38,6 +38,18 @@ public:
     FFlowIOOutput OnOutput;
 
     FFlowIONativeInput InputReceived;
+
+    // None selects the world. LevelInstance derives a stable namespace from the standalone room.
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="FlowIO|Address", meta=(ExposeOnSpawn="true"))
+    FName Scope;
+
+    // Unique within Scope. Required for persisted identity, independent of TargetName.
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="FlowIO|Save", meta=(ExposeOnSpawn="true"))
+    FName PersistentId;
+
+    UFUNCTION(BlueprintPure, Category="FlowIO")
+    FName GetScope() const;
+
     FFlowIONativeOutput OutputEmitted;
 
     const FFlowIOPort* FindOutput(FName Id) const;
@@ -55,5 +67,7 @@ private:
     UPROPERTY(EditAnywhere, Category="FlowIO", meta=(AllowPrivateAccess="true"))
     FName TargetName;
 
+    uint64 RegistrationSerial = 0;
+    FName RegisteredScope;
     TWeakObjectPtr<UFlowIOWorldSubsystem> Registry;
 };

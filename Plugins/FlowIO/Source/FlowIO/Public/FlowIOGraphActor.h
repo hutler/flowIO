@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "FlowIOGraph.h"
+#include "FlowIOSaveGame.h"
 #include "GameFramework/Actor.h"
 #include "FlowIOGraphActor.generated.h"
 
@@ -21,6 +21,18 @@ class FLOWIO_API AFlowIOGraphActor : public AActor
 
 public:
     AFlowIOGraphActor();
+
+    // None selects the world. LevelInstance derives a stable namespace from the standalone room.
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="FlowIO|Address", meta=(ExposeOnSpawn="true"))
+    FName Scope;
+
+    // Unique within Scope. Required for persisted identity, independent of TargetName.
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="FlowIO|Save", meta=(ExposeOnSpawn="true"))
+    FName PersistentId;
+
+    UFUNCTION(BlueprintPure, Category="FlowIO")
+    FName GetScope() const;
+
 
 #if WITH_EDITOR
     DECLARE_MULTICAST_DELEGATE_OneParam(FMapCheck, AFlowIOGraphActor*);
@@ -61,6 +73,9 @@ protected:
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
+    friend class UFlowIOWorldSubsystem;
+    int32 SaveFrame(FFlowIORootSave& Root) const;
+    void RestoreFrame(const FFlowIORootSave& Root,int32 Index);
     using FResults = TMap<FGuid, FFlowIOPayload>;
     struct FStep
     {
@@ -85,16 +100,24 @@ private:
         TWeakObjectPtr<UFlowIOListener> Listener;
     };
     TArray<FBinding> Bindings;
+    FName ActiveScope;
+    FName AddressScope(const FFlowIONode& N) const { return N.bGlobal ? NAME_None : ActiveScope; }
     FFlowIOPlan Plan;
     TMap<FGuid, FFlowIOValue> Variables;
     TArray<FStep> Queue;
     TMap<uint64, FTimerHandle> Timers;
+    TMap<uint64,FStep> PendingSteps;
+    TMap<uint64,FFlowIOPayload> PendingTargets;
+    void AwaitTarget(const FStep& Step, const FFlowIOPayload& Message, float Seconds);
+    void RetryTargets();
+    void Deliver(const FStep& Step,const FFlowIOPayload& Data);
+    void ScheduleDelay(const FStep& Step,float Seconds);
     UPROPERTY(Transient)
     TMap<uint64,TObjectPtr<AFlowIOGraphActor>> ChildCalls;
 
     TFunction<void(const FFlowIOPayload&)> OnReturn;
     TMap<FName,FName> RoleBindings;
-    void CallChild(const FStep& Step, FFlowIOPayload Arguments);
+    void CallChild(const FStep& Step, FFlowIOPayload Arguments,const FFlowIORootSave* Root=nullptr,const FFlowIOPendingSave* Saved=nullptr);
     void CompleteChild(uint64 Key, FStep Step, const FFlowIOPayload* Result);
     void CancelChildren();
 
@@ -102,10 +125,11 @@ private:
     {
         FStep Step;
         TSet<TWeakObjectPtr<AActor>> Remaining;
+        TSet<FFlowIOIdentity> Expected;
         TWeakObjectPtr<UFlowIOListener> Subscription;
     };
     TMap<uint64, FPendingOutput> PendingOutputs;
-    void BeginWait(const FStep& Step);
+    void BeginWait(const FStep& Step,const FFlowIOPendingSave* Saved=nullptr);
     void FinishWait(uint64 Key, FName Exit);
     void SourceRemoved(AActor* Source);
     void Follow(const FStep& Step, FName Pin);

@@ -2,6 +2,7 @@
 #include "FlowIOComponent.h"
 #include "FlowIOGraphActor.h"
 #include "TimerManager.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/PackageName.h"
 #include "FlowIOListener.h"
 #include "FlowIOWorldSubsystem.h"
@@ -851,6 +852,277 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIORooms,"FlowIO.Graph.SubgraphRooms",
 bool FFlowIORooms::RunTest(const FString&)
 {
     ADD_LATENT_AUTOMATION_COMMAND(FlowIOTests::FRoomCheck(this));
+    return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOScopeTest,"FlowIO.Streaming.Scope",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOScopeTest::RunTest(const FString&)
+{
+    using namespace FlowIOTests;
+    FTestWorld Scene;
+    FBuilder B;
+    B.Add(E::Listener,"Panel","Press");
+    B.Add(E::CallInput,"Door","Open");
+    B.Add(E::CallInput,"WorldLog","Notify").bGlobal=true;
+    B.Link(0,1);B.Link(1,2);
+    auto* Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+    Runner->Scope="West";
+    Runner->Graph=B.Graph;
+    TestTrue(TEXT("Scoped runner"),Runner->Start());
+    auto* IO=Scene.World->GetSubsystem<UFlowIOWorldSubsystem>();
+    int32 Global=0,Local=0;
+    Scene.Spawn("WorldLog","Notify")->InputReceived.AddLambda([&](FName,const FFlowIOEvent&){++Global;});
+    for (int Cycle=1; Cycle<=3; ++Cycle)
+    {
+        for (auto Scope : {"East","West"})
+        {
+            auto* Button=Scene.Spawn("Unbound");
+            Button->Scope=Scope;
+            Button->Outputs.Add(B.Graph->Nodes[0].Port);
+            Button->SetTargetName("Panel");
+            auto* Door=Scene.Spawn("Unbound","Open");
+            Door->Scope=Scope;
+            Door->SetTargetName("Door");
+            Door->InputReceived.AddLambda([&](FName,const FFlowIOEvent&){++Local;});
+            Button->EmitOutput("Press",{});
+            Door->GetOwner()->Destroy();
+            Button->GetOwner()->Destroy();
+            TestTrue(TEXT("Unload clears both addresses"),IO->FindTargets("Panel",Scope).IsEmpty() && IO->FindTargets("Door",Scope).IsEmpty());
+        }
+        TestTrue(TEXT("One local plus one global"),Global==Cycle && Local==Cycle);
+    }
+    return true;
+}
+
+namespace FlowIOTests
+{
+    class FLateDelivery : public IAutomationLatentCommand
+    {
+        FAutomationTestBase* Test;
+        FTestWorld Scene;
+        int Calls=0, States=0, Timeouts=0, Phase=0;
+        uint64 Frame=GFrameCounter;
+        AFlowIOGraphActor* Runner;
+        UFlowIOComponent* Button;
+        UFlowIOComponent* Door;
+    public:
+        explicit FLateDelivery(FAutomationTestBase* T):Test(T)
+        {
+            Scene.World->GetTimerManager().Tick(0);
+            FBuilder B;
+            B.Add(E::OnOutput,"Switch","Press");
+            auto& Set=B.Add(E::CallInput,"Doors","SetOpen");
+            Set.DeliveryMode=EFlowIODeliveryMode::RememberState;
+            Set.Port.Fields.Add("Open",EFlowIOType::Bool);
+            Set.Defaults.Add("Open").BoolValue=true;
+            B.Link(0,1);
+            FFlowIOPlan Plan;
+            Test->TestFalse(TEXT("Reject unsafe retention"),B.Graph->Compile(Plan));
+            Set.Port.bIdempotent=true;
+            B.Add(E::CallInput,"Doors","Open");
+            auto& Late=B.Add(E::CallInput,"Doors","Ring");
+            Late.DeliveryMode=EFlowIODeliveryMode::WaitForTarget;
+            Late.Lifetime=1;
+            B.Add(E::CallInput,"Log","Timeout");
+            B.Link(1,2); B.Link(2,3); B.Link(3,4,"Timeout");
+            Button=Scene.Spawn("Switch",NAME_None,B.Graph->Nodes[0].Port);
+            Scene.Spawn("Log","Timeout")->InputReceived.AddLambda([this](FName,const FFlowIOEvent&){++Timeouts;});
+            Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+            Runner->Graph=B.Graph;
+            Runner->SetTracing(true);
+            Test->TestTrue(TEXT("Start delivery"),Runner->Start());
+            auto* IO=Scene.World->GetSubsystem<UFlowIOWorldSubsystem>();
+            FFlowIOEvent Closed;
+            Closed.Data.Fields.Add("Open").BoolValue=false;
+            IO->Remember({},"Doors","SetOpen",Closed,20);
+            Button->EmitOutput("Press",{});
+            Scene.Spawn("Doors","Other");
+            Door=Scene.Spawn("Doors","Ring");
+            Door->Inputs.Add(B.Graph->Nodes[1].Port);
+            Door->Inputs.AddDefaulted_GetRef().Id="Open";
+            Door->InputReceived.AddLambda([this](FName Port,const FFlowIOEvent& Event)
+            {
+                if (Port=="SetOpen" && Event.Data.Fields.FindChecked("Open").BoolValue) ++States;
+                else if (Port=="Ring") ++Calls;
+                else Test->AddError(TEXT("Unexpected replay"));
+            });
+        }
+        virtual bool Update() override
+        {
+            if (Frame==GFrameCounter) return false;
+            Frame=GFrameCounter;
+            Scene.World->GetTimerManager().Tick(Phase ? 2 : .1f);
+            if (Phase++==0)
+            {
+                Test->TestTrue(TEXT("Late state and command once"),States==1 && Calls==1 && Runner->GetWaiting().IsEmpty());
+                Door->GetOwner()->Destroy();
+                Button->EmitOutput("Press",{});
+                return false;
+            }
+            if (Phase==2)
+            {
+                Test->TestTrue(TEXT("Incompatible recipient times out"),Timeouts==1 && Runner->GetWaiting().IsEmpty());
+                Button->EmitOutput("Press",{});
+                Runner->Stop();
+                Test->TestTrue(TEXT("Cancel state"),Scene.World->GetSubsystem<UFlowIOWorldSubsystem>()->ForgetState({},"Doors","SetOpen"));
+                return false;
+            }
+            Test->TestTrue(TEXT("Stop cancels"),Timeouts==1 && Calls==1 && Runner->GetWaiting().IsEmpty());
+            return true;
+        }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOLate,"FlowIO.Streaming.Delivery",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOLate::RunTest(const FString&)
+{
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOTests::FLateDelivery(this));
+    return true;
+}
+
+namespace FlowIOTests
+{
+    class FSaveCheck final : public IAutomationLatentCommand
+    {
+        FAutomationTestBase* Test;
+        FTestWorld Scene;
+        AFlowIOGraphActor* Runner;
+        UFlowIOComponent *Switch, *First, *Second;
+        uint64 Frame=GFrameCounter;
+        int Phase=0;
+        TArray<FName> Calls;
+    public:
+        explicit FSaveCheck(FAutomationTestBase* T):Test(T)
+        {
+            Scene.World->GetTimerManager().Tick(0);
+            FBuilder Room;
+            Room.Add(E::Entry);
+            Room.Add(E::Timer).Seconds=1;
+            Room.Add(E::Return);
+            Room.Link(0,1); Room.Link(1,2);
+            FBuilder B;
+            auto& Vars=B.Graph->Variables;
+            Vars.SetNum(2);
+            Vars[0].Name="Keep";
+            Vars[0].bSaveGame=true;
+            Vars[1].Name="Reset";
+            B.Add(E::OnOutput,"Switch","Start").Port.Fields.Add("Label",EFlowIOType::String);
+            B.Add(E::Sequence).Branches=6;
+            B.Add(E::Delay).Seconds=1;
+            B.Add(E::CallInput,"Log","Delay").Port.Fields.Add("Label",EFlowIOType::String);
+            B.Add(E::Counter).Threshold=2;
+            B.Add(E::CallInput,"Log","Count");
+            B.Add(E::CallSubgraph).Subgraph=Room.Graph;
+            B.Add(E::CallInput,"Log","Child");
+            auto& Wait=B.Add(E::WaitForOutput,"Door","Opened");
+            Wait.WaitMode=EFlowIOWait::All;
+            Wait.Seconds=4;
+            B.Add(E::CallInput,"Log","Ack");
+            B.Add(E::CallInput,"Log","Armed");
+            for (int I=0;I<2;++I)
+            {
+                auto& Set=B.Add(E::Set);
+                Set.Variable=Vars[I].Id;
+                Set.Defaults.Add("Value").BoolValue=true;
+            }
+            B.Add(E::CallInput,"Late","Ring").DeliveryMode=EFlowIODeliveryMode::WaitForTarget;
+            B.Link(0,1); B.Link(1,2,"Then 1"); B.Link(2,3); B.Link(0,3,"Label","Label");
+            B.Link(1,4,"Then 2"); B.Link(4,5,"Reached"); B.Link(1,6,"Then 3"); B.Link(6,7);
+            B.Link(1,8,"Then 4"); B.Link(8,9,"Completed"); B.Link(8,10,"Armed");
+            B.Link(1,11,"Then 5"); B.Link(11,12); B.Link(1,13,"Then 6");
+            Switch=Scene.Spawn("Switch",NAME_None,B.Graph->Nodes[0].Port);
+            Switch->PersistentId="Button01";
+            First=Scene.Spawn("Door",NAME_None,B.Graph->Nodes[8].Port);
+            Second=Scene.Spawn("Door",NAME_None,B.Graph->Nodes[8].Port);
+            First->PersistentId="A"; Second->PersistentId="B";
+            auto* Log=Scene.Spawn("Log");
+            for (int I : {3,5,7,9,10}) Log->Inputs.Add(B.Graph->Nodes[I].Port);
+            Log->InputReceived.AddLambda([this](FName Name,const FFlowIOEvent& Event)
+            {
+                Calls.Add(Name);
+                if (Name=="Delay") Test->TestTrue(TEXT("Value survives missing source"),
+                    Event.Data.Fields["Label"].StringValue==TEXT("original") && !Event.Source.IsValid());
+            });
+            Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+            Runner->PersistentId="RoomLogic";
+            Runner->Graph=B.Graph;
+            Runner->SetTracing(true);
+            Test->TestTrue(TEXT("Start save test"),Runner->Start());
+            Press();
+            First->EmitOutput("Opened",{});
+        }
+        void Press()
+        {
+            FFlowIOPayload Data;
+            auto& V=Data.Fields.Add("Label");
+            V.Type=EFlowIOType::String;
+            V.StringValue=TEXT("original");
+            Switch->EmitOutput("Start",Data);
+        }
+        bool Update() override
+        {
+            if (Frame==GFrameCounter) return false;
+            Frame=GFrameCounter;
+            Scene.World->GetTimerManager().Tick(Phase==0?.45f:Phase==1?.25f:.35f);
+            if (Phase++==0)
+            {
+                auto* IO=Scene.World->GetSubsystem<UFlowIOWorldSubsystem>();
+                auto* Snapshot=IO->CaptureSave();
+                TArray<uint8> Bytes;
+                if (!Snapshot || Snapshot->Graphs.Num()!=1 || !UGameplayStatics::SaveGameToMemory(Snapshot,Bytes))
+                {
+                    Test->AddError(TEXT("Capture failed"));
+                    return true;
+                }
+                auto* Copy=Cast<UFlowIOSaveGame>(UGameplayStatics::LoadGameFromMemory(Bytes));
+                if (!Copy || Copy->Graphs.Num()!=1 || Copy->Graphs[0].Frames.Num()!=2)
+                {
+                    Test->AddError(TEXT("Missing child frame"));
+                    return true;
+                }
+                Copy->FormatVersion=2;
+                Test->TestFalse(TEXT("Reject unknown format"),IO->RestoreSave(Copy));
+                Copy->FormatVersion=1;
+                auto& Deleted=Copy->Graphs[0].Frames[0].Pending.AddDefaulted_GetRef();
+                Deleted.Node=FGuid::NewGuid();
+                Deleted.Seconds=1;
+                Switch->GetOwner()->Destroy();
+                Runner->Graph->Variables[0].Name="Renamed";
+                for (int I=0;I<3;++I) Test->TestTrue(TEXT("Reload"),IO->RestoreSave(Copy));
+                Test->TestTrue(TEXT("Deleted node diagnostic"),Runner->LastError.Contains(Deleted.Node.ToString()));
+                FFlowIOValue V;
+                Test->TestTrue(TEXT("Retain by GUID"),Runner->ReadVariable("Renamed",V) && V.BoolValue);
+                Test->TestTrue(TEXT("Reset transient"),Runner->ReadVariable("Reset",V) && !V.BoolValue);
+                First->EmitOutput("Opened",{});
+                Test->TestTrue(TEXT("No duplicate Armed or ack"),Calls==TArray<FName>{"Armed"});
+                Second->EmitOutput("Opened",{});
+                Scene.Spawn("Late","Ring")->InputReceived.AddLambda([this](FName N,const FFlowIOEvent&){Calls.Add(N);});
+                return false;
+            }
+            if (Phase==2)
+            {
+                Test->TestTrue(TEXT("Outstanding ack and target only"),Calls==TArray<FName>{"Armed","Ack","Ring"});
+                return false;
+            }
+            Test->TestTrue(TEXT("Resume both remaining timers exactly once"),Calls.Num()==5 && Calls.Contains("Delay") &&
+                Calls.Contains("Child") && Runner->GetWaiting().IsEmpty());
+            Switch=Scene.Spawn("Switch",NAME_None,Runner->Graph->Nodes[0].Port);
+            Press();
+            Test->TestTrue(TEXT("One subscription and restored counter"),Calls.Num()==8 && Calls.Contains("Count"));
+            Runner->Stop();
+            return true;
+        }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOSaveCheck,"FlowIO.Streaming.Save",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOSaveCheck::RunTest(const FString&)
+{
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOTests::FSaveCheck(this));
     return true;
 }
 

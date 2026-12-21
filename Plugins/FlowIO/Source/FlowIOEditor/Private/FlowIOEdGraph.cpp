@@ -231,6 +231,11 @@ namespace FlowIOEditor
             if (N.Op == EFlowEditorOp::Listener && N.ListenerClass && N.ListenerClass != UFlowIOListener::StaticClass())
                 Heading = N.ListenerClass->GetDisplayNameText().ToString();
             FString Config;
+            if (N.Op==EFlowEditorOp::CallInput && N.DeliveryMode!=EFlowIODeliveryMode::Immediate)
+            {
+                const FString Title=Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
+                Heading=Title.Left(Title.Find(TEXT("\n")));
+            }
             if (bEndpoint) Config = N.TargetName.ToString() + TEXT("  ·  ") + N.Port.Id.ToString();
             if (N.Op == EFlowEditorOp::WaitForOutput)
                 Config += FString::Printf(TEXT("  /  %s  %.3g s"), N.WaitMode == EFlowIOWait::All ? TEXT("All") : TEXT("Any"), N.Seconds);
@@ -447,6 +452,9 @@ FLinearColor UFlowIOEdNode::GetNodeTitleColor() const
 FText UFlowIOEdNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
 {
     FString Title = Label(Rule.Op).ToString();
+    if (Rule.Op == EFlowEditorOp::CallInput && Rule.DeliveryMode != EFlowIODeliveryMode::Immediate)
+        Title = FString::Printf(TEXT("%s  ·  %.3g s"),
+            Rule.DeliveryMode == EFlowIODeliveryMode::WaitForTarget ? TEXT("Wait for Target") : TEXT("Remember State"), Rule.Lifetime);
     if (Rule.IsEvent() || Rule.Op == EFlowEditorOp::CallInput || Rule.Op == EFlowEditorOp::WaitForOutput)
         Title += FString::Printf(TEXT("\n%s  ·  %s"), *Rule.TargetName.ToString(), *Rule.Port.Id.ToString());
     if (Rule.Op == EFlowEditorOp::Delay || Rule.Op == EFlowEditorOp::Timer) Title += FString::Printf(TEXT("  %.2g s"), Rule.Seconds);

@@ -26,6 +26,11 @@ const FFlowIOPort* UFlowIOComponent::FindOutput(FName Id) const
     return Outputs.FindByPredicate([Id](const FFlowIOPort& Port) { return Port.Id == Id; });
 }
 
+FName UFlowIOComponent::GetScope() const
+{
+    return Registry.IsValid() ? RegisteredScope : UFlowIOWorldSubsystem::ResolveScope(GetOwner(),Scope);
+}
+
 void UFlowIOComponent::BeginPlay()
 {
     Super::BeginPlay();
@@ -67,6 +72,7 @@ FFlowIOEvent UFlowIOComponent::MakeEvent(FName Output, const FFlowIOPayload& Dat
     FFlowIOEvent Event;
     Event.ChainId = FGuid::NewGuid();
     Event.SourceName = TargetName;
+    Event.SourceScope = GetScope();
     Event.Output = Output;
     Event.Source = GetOwner();
     Event.Instigator = InstigatorActor;
@@ -95,7 +101,7 @@ bool UFlowIOComponent::EmitOutput(FName Output, const FFlowIOPayload& Data, AAct
 FFlowIODelivery UFlowIOComponent::CallInput(FName Target, FName Input, const FFlowIOPayload& Data, AActor* InstigatorActor)
 {
     UFlowIOWorldSubsystem* WorldIO = Registry.Get();
-    return WorldIO ? WorldIO->Dispatch(Target, Input, MakeEvent(NAME_None, Data, InstigatorActor)) : FFlowIODelivery{};
+    return WorldIO ? WorldIO->Dispatch(Target, Input, MakeEvent(NAME_None, Data, InstigatorActor), nullptr, GetScope()) : FFlowIODelivery{};
 }
 
 bool UFlowIOComponent::Receive(FName Input, const FFlowIOEvent& Event)

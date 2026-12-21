@@ -13,6 +13,9 @@ enum class EFlowIOOp : uint8
 };
 
 UENUM()
+enum class EFlowIODeliveryMode : uint8 { Immediate, WaitForTarget, RememberState };
+
+UENUM()
 enum class EFlowIOWait : uint8 { Any, All };
 
 UENUM()
@@ -34,6 +37,9 @@ struct FLOWIO_API FFlowIOVariable
 
     UPROPERTY(EditAnywhere, Category="Variable")
     FFlowIOValue Initial;
+
+    UPROPERTY(EditAnywhere, Category="Variable")
+    bool bSaveGame = false;
 };
 
 struct FLOWIO_API FFlowIOPin
@@ -58,6 +64,9 @@ struct FLOWIO_API FFlowIONode
     UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput", EditConditionHides))
     FName TargetName;
 
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput", EditConditionHides))
+    bool bGlobal = false;
+
     UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput || Op == EFlowIOOp::Entry || Op == EFlowIOOp::Return", EditConditionHides))
     FFlowIOPort Port;
 
@@ -78,6 +87,12 @@ struct FLOWIO_API FFlowIONode
 
     UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Delay || Op == EFlowIOOp::Timer || Op == EFlowIOOp::WaitForOutput", EditConditionHides, ClampMin="0", Units="s"))
     float Seconds = 1.f;
+
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::CallInput", EditConditionHides))
+    EFlowIODeliveryMode DeliveryMode = EFlowIODeliveryMode::Immediate;
+
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::CallInput && DeliveryMode != EFlowIODeliveryMode::Immediate", EditConditionHides, ClampMin="0.01", ClampMax="86400", Units="s"))
+    float Lifetime = 30.f;
 
     UPROPERTY(EditAnywhere, Category="Logic", meta=(EditCondition="Op == EFlowIOOp::Counter", EditConditionHides, ClampMin="1"))
     int32 Threshold = 3;

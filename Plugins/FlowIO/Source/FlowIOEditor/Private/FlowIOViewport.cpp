@@ -41,8 +41,8 @@ void SFlowIORoutes::RebuildLines(const TSet<int32>& Visible)
     for (int32 Id:Visible)
     {
         const auto& R=Index.Rows[Id];
-        const auto Sources=Index.Actors(R.Source.TargetName,&R.Source);
-        const auto Targets=Index.Actors(R.Target.TargetName,&R.Target);
+        const auto Sources=Index.Actors(R.Source.TargetName,&R.Source,R.ScopeFor(R.Source));
+        const auto Targets=Index.Actors(R.Target.TargetName,&R.Target,R.ScopeFor(R.Target));
         const int64 Count=int64(Sources.Num())*FMath::Max(1,Targets.Num());
         Overflow+=FMath::Max<int64>(0,Count-(MaxLines-Lines.Num()));
         for (auto* A:Sources)

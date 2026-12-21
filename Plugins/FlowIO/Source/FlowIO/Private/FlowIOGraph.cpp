@@ -36,6 +36,7 @@ TArray<FFlowIOPin> FFlowIONode::Pins(const UFlowIOGraph& Asset) const
     case E::CallInput:
     {
         if (Op != E::Return) Exec("Out");
+        if (Op == E::CallInput && DeliveryMode == EFlowIODeliveryMode::WaitForTarget) Exec("Timeout");
         TArray<FName> Names;
         Port.Fields.GetKeys(Names);
         Names.Sort(FNameLexicalLess());
@@ -201,6 +202,13 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
                 return Fail(N.Id, TEXT("Specify Target Name and Port ID"));
             if (N.Op == E::Listener && (!N.ListenerClass || N.ListenerClass->HasAnyClassFlags(CLASS_Abstract)))
                 return Fail(N.Id, TEXT("Choose a concrete listener class"));
+            if (N.Op == E::CallInput && N.DeliveryMode != EFlowIODeliveryMode::Immediate)
+            {
+                if (!FMath::IsFinite(N.Lifetime) || N.Lifetime <= 0 || N.Lifetime > 86400)
+                    return Fail(N.Id, TEXT("Delivery lifetime must be positive and at most one day"));
+                if (N.DeliveryMode == EFlowIODeliveryMode::RememberState && !N.Port.bIdempotent)
+                    return Fail(N.Id, TEXT("Remember State requires an idempotent input"));
+            }
             if (N.Op == E::Delay && (!FMath::IsFinite(N.Seconds) || N.Seconds < 0))
                 return Fail(N.Id, TEXT("Delay must be finite and non-negative"));
             if (N.Op == E::WaitForOutput && (!FMath::IsFinite(N.Seconds) || N.Seconds <= 0))

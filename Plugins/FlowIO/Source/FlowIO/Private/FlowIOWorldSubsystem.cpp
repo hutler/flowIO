@@ -1,11 +1,24 @@
 #include "FlowIOWorldSubsystem.h"
 #include "FlowIOComponent.h"
-#if WITH_EDITOR
 #include "Engine/World.h"
+#include "TimerManager.h"
+#include "LevelInstance/LevelInstanceSubsystem.h"
+#include "LevelInstance/LevelInstanceInterface.h"
+#if WITH_EDITOR
 UFlowIOWorldSubsystem::FDelivered UFlowIOWorldSubsystem::OnDelivered;
 #endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogFlowIO, Log, All);
+
+FName UFlowIOWorldSubsystem::ResolveScope(const AActor* Owner, FName Scope)
+{
+    if (Scope != "LevelInstance") return Scope;
+    auto* World = Owner ? Owner->GetWorld() : nullptr;
+    auto* Levels = World ? World->GetSubsystem<ULevelInstanceSubsystem>() : nullptr;
+    const auto* Instance = Levels ? Levels->GetOwningLevelInstance(Owner->GetLevel()) : nullptr;
+    if (!Instance || !Instance->HasValidLevelInstanceID()) return "LevelInstance";
+    return FName(*FString::Printf(TEXT("LI_%s"), *Instance->GetLevelInstanceID().GetContainerID().ToString()));
+}
 
 bool UFlowIOWorldSubsystem::Register(UFlowIOComponent* Component)
 {
@@ -25,15 +38,19 @@ bool UFlowIOWorldSubsystem::Register(UFlowIOComponent* Component)
             return false;
         }
     }
-    Groups.FindOrAdd(Component->GetTargetName()).AddUnique(Component);
+    Component->RegisteredScope = ResolveScope(Component->GetOwner(),Component->Scope);
+    if (Component->RegisteredScope == "LevelInstance") return false;
+    Groups.FindOrAdd(FAddress(Component->RegisteredScope, Component->GetTargetName())).AddUnique(Component);
     Component->Registry = this;
+    ++Component->RegistrationSerial;
+    Replay(Component);
     RegistrationChanged.Broadcast(Component, true);
     return true;
 }
 
 void UFlowIOWorldSubsystem::Unregister(UFlowIOComponent* Component)
 {
-    const FName Name = Component->GetTargetName();
+    const FAddress Name(Component->RegisteredScope, Component->GetTargetName());
     if (FGroup* Group = Groups.Find(Name))
     {
         Group->RemoveAllSwap([Component](const auto& Item) { return !Item.IsValid() || Item.Get() == Component; });
@@ -43,8 +60,9 @@ void UFlowIOWorldSubsystem::Unregister(UFlowIOComponent* Component)
     RegistrationChanged.Broadcast(Component, false);
 }
 
-UFlowIOWorldSubsystem::FGroup UFlowIOWorldSubsystem::FindTargets(FName Target)
+UFlowIOWorldSubsystem::FGroup UFlowIOWorldSubsystem::FindTargets(FName Name, FName Scope)
 {
+    const FAddress Target(Scope,Name);
     if (FGroup* Group = Groups.Find(Target))
     {
         Group->RemoveAllSwap([](const auto& Item) { return !Item.IsValid(); });
@@ -57,16 +75,16 @@ UFlowIOWorldSubsystem::FGroup UFlowIOWorldSubsystem::FindTargets(FName Target)
 void UFlowIOWorldSubsystem::Publish(const FFlowIOEvent& Event)
 {
     // Keep a channel alive if the last listener unsubscribes inside its callback.
-    if (const auto Channel = Channels.FindRef(FChannelKey(Event.SourceName, Event.Output)))
+    if (const auto Channel = Channels.FindRef(FChannelKey(FAddress(Event.SourceScope, Event.SourceName), Event.Output)))
     {
         Channel->Broadcast(Event);
     }
 }
 
-FFlowIODelivery UFlowIOWorldSubsystem::Dispatch(FName Target, FName Input, const FFlowIOEvent& Event, TArray<FString>* Details)
+FFlowIODelivery UFlowIOWorldSubsystem::Dispatch(FName Target, FName Input, const FFlowIOEvent& Event, TArray<FString>* Details, FName Scope)
 {
     // Handlers can destroy or rename recipients during delivery.
-    const FGroup Snapshot = FindTargets(Target);
+    const FGroup Snapshot = FindTargets(Target,Scope);
     FFlowIODelivery Result;
     Result.Matched = Snapshot.Num();
     if (DeliveryDepth >= 32)
@@ -106,6 +124,7 @@ void UFlowIOWorldSubsystem::Deinitialize()
             if (UFlowIOComponent* Component = Weak.Get()) Component->Registry.Reset();
         }
     }
+    Desired.Reset();
     Groups.Reset();
     Channels.Reset();
     RegistrationChanged.Clear();

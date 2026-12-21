@@ -12,6 +12,7 @@ struct FFlowIORoute
     FGuid Delay;
     float Seconds = 0;
     bool bSimple = false;
+    FName ScopeFor(const FFlowIONode& N) const { return N.bGlobal || !Runner.IsValid() ? NAME_None : Runner->GetScope(); }
     FString Description() const;
     enum class EChange { Add, Update, Copy, Delete };
     bool Apply(EChange Change, const FFlowIONode& From, const FFlowIONode& To, float Wait, FString& Error) const;
@@ -24,7 +25,7 @@ struct FFlowIORouteIndex : FFlowIOScene
     TMap<FName,TArray<int32>> Incoming, Outgoing;
     void Build(UWorld* World);
     void Read(AFlowIOGraphActor* Runner);
-    TArray<AActor*> Actors(FName Name, const FFlowIONode* Rule=nullptr) const;
+    TArray<AActor*> Actors(FName Name, const FFlowIONode* Rule=nullptr,TOptional<FName> Scope={}) const;
 
     DECLARE_MULTICAST_DELEGATE_OneParam(FChanged,UFlowIOGraph*);
     static FChanged Changed;
