@@ -58,6 +58,19 @@ $results.tests | Format-Table fullTestPath, state, warnings, errors
 if ($process.ExitCode -ne 0 -or $results.failed -or !$results.succeeded -or $results.succeededWithWarnings -or $results.notRun -or $results.inProcess) {
     throw "FlowIO test run failed. See $index"
 }
+if (!$BenchmarkOnly) {
+    $passed = $results.tests | Where-Object state -eq 'Success' | Select-Object -ExpandProperty fullTestPath
+    foreach ($case in 'FlowIO.Mission.Assets','FlowIO.Mission.Play','FlowIO.Mission.ListenerPins',
+                      'FlowIO.Graph.ControlDataPins','FlowIO.Editor.ServerTrace') {
+        if ($case -notin $passed) { throw "Required test missing: $case" }
+    }
+    if ($Capture) {
+        foreach ($name in 'FG_Authority','FG_Mission_01','MissionChain_Start','MissionChain_Trace','MissionChain_Trigger') {
+            $png = Get-Item -LiteralPath "$root/Saved/FlowIOCaptures/$name.png"
+            if (!$png.Length -or $png.LastWriteTimeUtc -lt $started) { throw "Capture was not refreshed: $name" }
+        }
+    }
+}
 if ($Benchmark -or $BenchmarkOnly) {
     $file = Get-Item -LiteralPath "$root/Saved/FlowIO-Benchmark.csv"
     if ($file.LastWriteTimeUtc -lt $started) { throw 'Benchmark CSV was not refreshed' }

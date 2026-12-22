@@ -55,7 +55,8 @@ foreach ($item in Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Sort
     $key = [IO.Path]::GetRelativePath($stage,$item.FullName).Replace('\','/')
     $manifest[$key] = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 }
-$manifest.GetEnumerator() | ForEach-Object { "$($_.Value)  $($_.Key)" } | Set-Content "$stage/MANIFEST.sha256" -Encoding ascii
+$manifest.GetEnumerator() | ForEach-Object { "$($_.Value)  $($_.Key)" } | Set-Content "$stage/MANIFEST.sha256" -Encoding utf8
+& "$PSScriptRoot/VerifyInstall.ps1" -EngineRoot $EngineRoot -ProjectRoot $stage
 $manifest['MANIFEST.sha256'] = (Get-FileHash -LiteralPath "$stage/MANIFEST.sha256").Hash
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,[IO.Compression.CompressionLevel]::Fastest,$false)
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)

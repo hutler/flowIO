@@ -10,6 +10,8 @@
 
 ## FlowIO 1.0 для Win64
 
+[Скачать FlowIO 1.0.0 для UE 5.8.4](https://github.com/hutler/flowIO/releases/download/v1.0.0/FlowIO-1.0.0-UE5.8.4-Win64.zip) · [Описание выпуска и контрольные суммы](https://github.com/hutler/flowIO/releases/tag/v1.0.0)
+
 [Установка и перенос с MVP](docs/GettingStarted.md) · [Сеть](docs/Network.md) · [Производительность](docs/Performance.md) · [Проверенные сборки](docs/Release.md) · [Изменения](CHANGELOG.md)
 
 В сетевой игре **Authority Only** включён по умолчанию. Граф управляет дверями на сервере. Игровые акторы передают клиентам результат. В режиме PIE на панели трассировки видны роль мира и выбранный режим выполнения.

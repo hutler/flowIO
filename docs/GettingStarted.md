@@ -4,9 +4,10 @@
 
 Для UE 5.8.4 распакуйте архив Win64 в короткий путь, например `E:\FlowIO`. Для сборки C++ проекта нужны инструменты Visual Studio для разработки игр на C++, MSVC и Windows SDK. В архиве находятся готовый плагин в `Plugins/FlowIO`, исходники и проект с примерами. FlowGraph не требуется.
 
-Из каталога с `FlowIOHost.uproject` выполните в PowerShell, указав свою установку движка.
+В PowerShell 7 откройте каталог с `FlowIOHost.uproject`. Укажите свою установку движка. Первую команду выполните сразу после распаковки архива, пока редактор ещё не создавал файлы. В исходной копии из Git начинайте со второй команды.
 
 ```powershell
+.\Scripts\VerifyInstall.ps1 -EngineRoot E:\DEV\UEBASE\UE_5.8
 .\Scripts\Verify.ps1 -EngineRoot E:\DEV\UEBASE\UE_5.8 -Capture
 ```
 

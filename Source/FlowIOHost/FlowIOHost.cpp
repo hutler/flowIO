@@ -37,11 +37,18 @@ class FFlowIOHostModule final : public FDefaultGameModuleImpl
                 Step,*Runner->MissionState.ToString(),Squad->Count,Door->Opens,*Runner->LastError);
             return false;
         };
+        auto HasZoneEvent=[&](FName Expected)
+        {
+            FFlowIOValue Signal;
+            return Runner->ReadVariable("LastZoneEvent",Signal) &&
+                Signal.Type==EFlowIOType::Name && Signal.NameValue==Expected;
+        };
         if (!bRestored)
         {
             if (Runner->MissionState=="Standby") return W->GetTimeSeconds()<20.f || Fail(TEXT("startup"));
             Zone->IO->EmitOutput("Entered",{});
-            if (Runner->MissionState!="Infiltration") return Fail(TEXT("early exit"));
+            Zone->IO->EmitOutput("Exited",{});
+            if (Runner->MissionState!="Infiltration" || !HasZoneEvent(NAME_None)) return Fail(TEXT("early trigger"));
             Button->Press(W->GetFirstPlayerController());
             if (Runner->MissionState!="Secure" || Squad->Count!=4) return Fail(TEXT("button"));
             for (int32 I=3;I>=0;--I) Squad->SetCount(I);
@@ -49,8 +56,11 @@ class FFlowIOHostModule final : public FDefaultGameModuleImpl
             auto* IO=W->GetSubsystem<UFlowIOWorldSubsystem>();
             auto HasTimer=[](const UFlowIOSaveGame* Save)
             {
-                return Save && Save->Graphs.Num()==1 && Save->Graphs[0].Frames.Num()==1 &&
-                    Save->Graphs[0].Frames[0].Pending.Num()==1;
+                if (!Save || Save->Graphs.Num()!=1 || Save->Graphs[0].Frames.Num()!=1) return false;
+                const auto& Pending=Save->Graphs[0].Frames[0].Pending;
+                // EvacDelay supplies two seconds. The disconnected timer would wait ten.
+                return Pending.Num()==1 && Pending[0].Op==EFlowIOOp::Timer &&
+                    FMath::IsNearlyEqual(Pending[0].Seconds,2.f,.01f);
             };
             auto* Save=IO->CaptureSave();
             if (!HasTimer(Save)) return Fail(TEXT("timer"));
@@ -61,10 +71,14 @@ class FFlowIOHostModule final : public FDefaultGameModuleImpl
             return (Runner->MissionState=="Secure" && HasTimer(IO->CaptureSave())) || Fail(TEXT("restore"));
         }
         if (Runner->MissionState=="Secure") return W->GetTimeSeconds()<20.f;
-        if (Runner->MissionState!="Extraction" || Door->Opens!=1) return Fail(TEXT("extraction"));
+        if (Runner->MissionState!="Extraction" || Door->Opens!=1 || !HasZoneEvent(NAME_None))
+            return Fail(TEXT("extraction"));
+        Zone->IO->EmitOutput("Exited",{});
+        if (Runner->MissionState!="Extraction" || !HasZoneEvent("Exited")) return Fail(TEXT("exit pin"));
         Zone->IO->EmitOutput("Entered",{});
-        if (Runner->MissionState!="Complete" || Door->Opens!=1) return Fail(TEXT("complete"));
-        UE_LOG(LogTemp,Display,TEXT("FLOWIO_MISSION PASS restored=1 opens=1 state=Complete"));
+        if (Runner->MissionState!="Complete" || Door->Opens!=1 || !HasZoneEvent("Exited"))
+            return Fail(TEXT("enter pin"));
+        UE_LOG(LogTemp,Display,TEXT("FLOWIO_MISSION PASS restored=1 opens=1 state=Complete seconds=2 zone=Exited,Entered"));
         FinishFlowIOAcceptance(TEXT("Mission_01"),true);
         return true;
     }

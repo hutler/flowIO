@@ -76,7 +76,7 @@ $mission = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -ArgumentL
     '-FlowIOMissionTest', ('"-abslog=' + $missionLog + '"')
 )
 if (!$mission.WaitForExit(90000)) { $mission.Kill(); throw "Timeout in Mission_01. See $missionLog" }
-if ($mission.ExitCode -ne 0 -or !(Select-String -Quiet -LiteralPath $missionLog -Pattern 'FLOWIO_MISSION PASS restored=1 opens=1 state=Complete')) {
+if ($mission.ExitCode -ne 0 -or !(Select-String -Quiet -LiteralPath $missionLog -Pattern 'FLOWIO_MISSION PASS restored=1 opens=1 state=Complete seconds=2 zone=Exited,Entered')) {
     throw "Mission acceptance failed. See $missionLog"
 }
 Write-Output 'Mission_01 PASS'
