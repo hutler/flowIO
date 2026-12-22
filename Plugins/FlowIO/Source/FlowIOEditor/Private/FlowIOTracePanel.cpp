@@ -6,6 +6,7 @@
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SBorder.h"
 #include "Widgets/Text/STextBlock.h"
 
 static FString FlowIODebugName(const AFlowIOGraphActor* Runner)
@@ -21,6 +22,42 @@ FText SFlowIOWorkspace::DebugLabel() const
     const FString State = DebugActor->GetPausedNode().IsValid() ? TEXT("PAUSED    ") : TEXT("LIVE    ");
     return FText::FromString(State + FString::Printf(TEXT("PIE %d   /   %s"),
         DebugActor->GetWorld()->GetPackage()->GetPIEInstanceID(), *DebugActor->GetActorLabel()));
+}
+
+TSharedRef<SWidget> SFlowIOWorkspace::MissionMonitor()
+{
+    return SNew(SBorder).Padding(FMargin(14,10))
+        .BorderImage(FAppStyle::GetBrush("WhiteBrush"))
+        .BorderBackgroundColor(FLinearColor(.012f,.056f,.068f))
+        .Visibility_Lambda([this]
+        {
+            return DebugActor.IsValid() && !DebugActor->MissionState.IsNone() ? EVisibility::Visible : EVisibility::Collapsed;
+        })
+        [
+            SNew(SVerticalBox)
+            +SVerticalBox::Slot().AutoHeight()
+            [SNew(STextBlock).Text(INVTEXT("MISSION STATE")).ColorAndOpacity(FLinearColor(.34f,.85f,.78f))]
+            +SVerticalBox::Slot().AutoHeight().Padding(0,3)
+            [SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold",16)).Text_Lambda([this]
+            {
+                return DebugActor.IsValid() ? FText::FromName(DebugActor->MissionState) : FText::GetEmpty();
+            })]
+            +SVerticalBox::Slot().AutoHeight()
+            [SNew(STextBlock).OverflowPolicy(ETextOverflowPolicy::Ellipsis).Text_Lambda([this]
+            {
+                const auto* Runner=DebugActor.Get();
+                if (!Runner || !Runner->Graph) return FText::GetEmpty();
+                FString Line=FString::Printf(TEXT("Pending   %d"),Runner->GetWaiting().Num());
+                for (const auto& Var:Runner->Graph->Variables)
+                {
+                    FFlowIOValue Value;
+                    if (Runner->ReadVariable(Var.Name,Value))
+                        Line+=FString::Printf(TEXT("     /     %s   %s"),*Var.Name.ToString(),*Value.Display());
+                    if (Line.Len()>80) break;
+                }
+                return FText::FromString(Line);
+            })]
+        ];
 }
 
 TSharedRef<SWidget> SFlowIOWorkspace::DebugMenu()
@@ -85,6 +122,31 @@ EActiveTimerReturnType SFlowIOWorkspace::UpdateTrace(double Now, float Delta)
         if (Entry.Previous.IsValid()) Canvas->RecordedOutputs.Add({Entry.Previous,Entry.PreviousPin});
         if (Entry.Previous.IsValid() && Runner->GetWorld()->GetTimeSeconds() - Entry.Time <= 2.f)
             Canvas->HotOutputs.Add({Entry.Previous,Entry.PreviousPin});
+    }
+    // Reroutes are removed by the compiler. Highlight every visible wire segment.
+    TSet<FGuid> Reroutes;
+    for (const auto& Node:Canvas->Asset()->Nodes)
+        if (Node.Op==EFlowIOOp::Reroute && Node.bExecWire) Reroutes.Add(Node.Id);
+    if (!Reroutes.IsEmpty())
+    {
+        using FOutput=TPair<FGuid,FName>;
+        TMap<FOutput,FGuid> Next;
+        for (const auto& L:Canvas->Asset()->Links)
+            if (Reroutes.Contains(L.To)) Next.Add({L.From,L.Output},L.To);
+        auto Extend=[&](TSet<FOutput>& Outputs)
+        {
+            auto Pending=Outputs.Array();
+            while (!Pending.IsEmpty())
+                if (auto* Id=Next.Find(Pending.Pop()))
+                {
+                    FOutput Out(*Id,"Out");
+                    if (Outputs.Contains(Out)) continue;
+                    Outputs.Add(Out);
+                    Pending.Add(Out);
+                }
+        };
+        Extend(Canvas->RecordedOutputs);
+        Extend(Canvas->HotOutputs);
     }
     GraphView->Invalidate(EInvalidateWidgetReason::Paint);
     const uint64 Last = Entries.IsEmpty() ? 0 : Entries.Last().Serial;

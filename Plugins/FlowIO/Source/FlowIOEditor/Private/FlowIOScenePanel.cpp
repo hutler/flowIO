@@ -171,6 +171,8 @@ void SFlowIOWorkspace::DropActors(const TArray<TWeakObjectPtr<AActor>>& Actors, 
 
 void SFlowIOWorkspace::FocusNode(FGuid Id)
 {
+    if (auto* Block=Canvas->Asset()->Blocks.FindByPredicate([Id](const auto& B){return B.Members.Contains(Id);}))
+        ExpandBlock(Block->Id);
     for (UEdGraphNode* Node : Canvas->Nodes)
     {
         if (Node->NodeGuid != Id) continue;
@@ -200,6 +202,7 @@ void SFlowIOWorkspace::CopySelection()
             Clipboard->Comments.Add(Comment->Snapshot());
         else if (const auto* Node = Cast<UFlowIOEdNode>(Obj))
         {
+            if (Node->IsBlock()) continue;
             auto Rule = Node->Rule;
             Rule.Position = FIntPoint(Node->NodePosX,Node->NodePosY);
             Clipboard->Nodes.Add(Rule);
@@ -241,6 +244,9 @@ void SFlowIOWorkspace::PasteAt(FVector2f Position)
         N.Position += Offset;
         Model->Nodes.Add(N);
     }
+    for (auto& N:Model->Nodes)
+        if (Remap.FindKey(N.Id))
+            if (const auto* New=Remap.Find(N.Reference)) N.Reference=*New;
     for (auto Link : Clipboard->Links)
     {
         Link.From = Remap[Link.From];

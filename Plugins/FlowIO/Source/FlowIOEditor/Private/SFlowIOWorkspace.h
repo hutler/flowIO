@@ -22,6 +22,13 @@ public:
     TSharedPtr<SGraphEditor> GraphView;
     void DropActors(const TArray<TWeakObjectPtr<AActor>>& Actors, UEdGraph* Graph, const FVector2f& Position);
     void CreateComment();
+    TSharedRef<SWidget> NavigationMenu();
+    void AddBookmark(FString Name);
+    void MoveToBookmark(int32 Index);
+    void EditBookmark(int32 Index,FString Name);
+    void CollapseSelection(FString Name);
+    void ExpandBlock(FGuid Id);
+    void RemoveSelected();
     void ToggleBreakpoints();
     FReply ContinuePIE();
     void CopySelection();
@@ -53,6 +60,7 @@ private:
     TWeakObjectPtr<AFlowIOGraphActor> DebugActor;
     TSharedPtr<SVerticalBox> TraceRows;
     TSharedPtr<class SScrollBox> TraceScroll;
+    TSharedRef<SWidget> MissionMonitor();
     TSharedRef<SWidget> DebugMenu();
     FText DebugLabel() const;
     uint64 ShownSerial = 0;
@@ -73,6 +81,5 @@ private:
     FText Status;
     FSlateColor StatusColor;
     void SelectionChanged(const FGraphPanelSelectionSet& Selection);
-    void RemoveSelected();
     FReply Validate();
 };

@@ -36,6 +36,12 @@ int32 AFlowIOGraphActor::SaveFrame(FFlowIORootSave& Root) const
     FFlowIOFrameSave Frame; // Recursive children can reallocate Root.Frames.
     for (const auto& V : Active->Variables)
         if (V.bSaveGame) Frame.Variables.Add(V.Id,Variables.FindChecked(V.Id));
+    Frame.MissionState=MissionState;
+    for (int32 I:Plan.Events)
+    {
+        const auto& N=Active->Nodes[I];
+        if (N.Op==EFlowIOOp::Listener) Frame.ListenerStates.Add(N.Id,!DisabledListeners.Contains(N.Id));
+    }
     Frame.State=State;
     for (const auto& N : Active->Nodes)
         if (State.Contains(N.Id)) Frame.Kinds.Add(N.Id,N.Op);
@@ -81,6 +87,21 @@ void AFlowIOGraphActor::RestoreFrame(const FFlowIORootSave& Root,int32 Index)
         LastError=TEXT("FlowIO restore skipped missing or incompatible entry ")+Id.ToString();
         UE_LOG(LogTemp,Display,TEXT("%s"),*LastError);
     };
+    if (!Frame.MissionState.IsNone())
+    {
+        if (Active->MissionStates.Contains(Frame.MissionState)) MissionState=Frame.MissionState;
+        else
+        {
+            LastError=TEXT("Missing saved mission state ")+Frame.MissionState.ToString();
+            UE_LOG(LogTemp,Display,TEXT("%s"),*LastError);
+        }
+    }
+    for (const auto& Pair : Frame.ListenerStates)
+    {
+        const int32 I=Find(Pair.Key);
+        if (I!=INDEX_NONE && Active->Nodes[I].Op==EFlowIOOp::Listener) SetListenerEnabled(I,Pair.Value);
+        else Skip(Pair.Key);
+    }
     for (const auto& Pair : Frame.Variables)
     {
         const auto* V=Active->FindVariable(Pair.Key);

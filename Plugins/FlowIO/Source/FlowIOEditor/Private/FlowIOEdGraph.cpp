@@ -113,14 +113,14 @@ namespace FlowIOEditor
             {
                 Params.WireColor = Color(Pin->PinType.PinCategory);
                 Params.WireThickness = Pin->PinType.PinCategory == "exec" ? 3.f : 2.f;
-                if (Pin->bOrphanedPin || (In && In->bOrphanedPin))
+                if (Pin->bOrphanedPin || (In && In->bOrphanedPin) || (Out && In && Out->PinType.PinCategory!=In->PinType.PinCategory))
                     Params.WireColor = FLinearColor::Red;
                 else if (Out && In && Out->PinType.PinCategory == "exec")
                 {
                     auto* Node = Cast<UFlowIOEdNode>(Out->GetOwningNode());
                     if (Node && Node->Canvas()->bTracing)
                     {
-                        const auto Key = TPair<FGuid,FName>(Node->NodeGuid,Out->PinName);
+                        const auto Key = UFlowIOEdNode::Endpoint(Out);
                         const bool bRecent = Node->Canvas()->HotOutputs.Contains(Key);
                         const bool bRecorded = Node->Canvas()->RecordedOutputs.Contains(Key);
                         Params.WireColor = bRecent ? FLinearColor(1.f,.63f,.05f) :
@@ -223,9 +223,24 @@ namespace FlowIOEditor
             RightNodeBox.Reset();
             auto* Node = CastChecked<UFlowIOEdNode>(GraphNode);
             const auto& N = Node->Rule;
+            if (N.Op==EFlowEditorOp::Reroute)
+            {
+                GetOrAddSlot(ENodeZone::Center).VAlign(VAlign_Center)
+                [
+                    SNew(SBorder).BorderImage(Skin("Body")).Padding(FMargin(2,1))
+                    [
+                        SNew(SHorizontalBox)
+                        +SHorizontalBox::Slot().AutoWidth()[SAssignNew(LeftNodeBox,SVerticalBox)]
+                        +SHorizontalBox::Slot().AutoWidth().Padding(8,0,0,0)[SAssignNew(RightNodeBox,SVerticalBox)]
+                    ]
+                ];
+                CreatePinWidgets();
+                return;
+            }
             const bool bEndpoint = N.IsEvent() || N.Op == EFlowEditorOp::CallInput || N.Op == EFlowEditorOp::WaitForOutput;
             const bool bVariable = N.Op == EFlowEditorOp::Get || N.Op == EFlowEditorOp::Set;
-            const bool bConfig = bEndpoint || bVariable || N.Op == EFlowEditorOp::Delay || N.Op == EFlowEditorOp::Timer ||
+            const bool Controls=N.Op==EFlowEditorOp::EnableListener || N.Op==EFlowEditorOp::DisableListener;
+            const bool bConfig = Controls || bEndpoint || bVariable || N.Op == EFlowEditorOp::Delay || N.Op == EFlowEditorOp::Timer ||
                 N.Op == EFlowEditorOp::Counter || N.Op == EFlowEditorOp::Gate || N.Op == EFlowEditorOp::CallSubgraph;
             FString Heading = bConfig ? Label(N.Op).ToString() : Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
             if (N.Op == EFlowEditorOp::Listener && N.ListenerClass && N.ListenerClass != UFlowIOListener::StaticClass())
@@ -236,7 +251,13 @@ namespace FlowIOEditor
                 const FString Title=Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
                 Heading=Title.Left(Title.Find(TEXT("\n")));
             }
+            if (Controls)
+            {
+                const auto* Def=Node->Canvas()->Asset()->FindNode(N.Reference);
+                Config=Def?Def->TargetName.ToString()+TEXT("  ·  ")+Def->Port.Id.ToString():FString(TEXT("[missing listener]"));
+            }
             if (bEndpoint) Config = N.TargetName.ToString() + TEXT("  ·  ") + N.Port.Id.ToString();
+            if (N.Op==EFlowEditorOp::Listener && !N.bInitiallyEnabled) Config+=TEXT("  /  Starts off");
             if (N.Op == EFlowEditorOp::WaitForOutput)
                 Config += FString::Printf(TEXT("  /  %s  %.3g s"), N.WaitMode == EFlowIOWait::All ? TEXT("All") : TEXT("Any"), N.Seconds);
             if (bVariable)
@@ -285,14 +306,18 @@ namespace FlowIOEditor
         }
         virtual TSharedPtr<SGraphPin> CreatePinWidget(UEdGraphPin* Pin) const override
         {
-            if (Pin->Direction == EGPD_Input && Pin->PinType.PinCategory != "exec") return SNew(SValuePin, Pin);
-            return SGraphNode::CreatePinWidget(Pin);
+            if (!Pin->bDefaultValueIsIgnored && Pin->Direction == EGPD_Input && Pin->PinType.PinCategory != "exec") return SNew(SValuePin, Pin);
+            auto Widget=SGraphNode::CreatePinWidget(Pin);
+            if (Widget && CastChecked<UFlowIOEdNode>(GraphNode)->Rule.Op==EFlowEditorOp::Reroute)
+                Widget->SetShowLabel(false);
+            return Widget;
         }
         virtual void MoveTo(const FVector2f& NewPosition, FNodeSet& Filter, bool bMarkDirty = true) override
         {
             SGraphNode::MoveTo(NewPosition, Filter, bMarkDirty);
             UFlowIOEdNode* Node = CastChecked<UFlowIOEdNode>(GraphNode);
             UFlowIOGraph* Asset = Node->Canvas()->Asset();
+            if (Node->IsBlock()) { Node->UpdateBlockPosition(); return; }
             if (auto* Stored = Asset->Nodes.FindByPredicate([Node](const auto& N){ return N.Id == Node->NodeGuid; }))
             {
                 const FIntPoint Pos(Node->NodePosX, Node->NodePosY);
@@ -309,6 +334,12 @@ namespace FlowIOEditor
     {
         EFlowEditorOp Op;
         FGuid Variable;
+        FGuid Reference;
+        FName Stage;
+
+        FAddAction(EFlowEditorOp InOp,const FString& Name,FGuid Ref,FName InStage)
+            : FEdGraphSchemaAction(INVTEXT("Mission"),FText::FromString(Label(InOp).ToString()+TEXT("   ")+Name),Label(InOp),0),
+              Op(InOp),Reference(Ref),Stage(InStage) {}
 
         FAddAction(EFlowEditorOp InOp, const TCHAR* Group, const FFlowIOVariable* Var = nullptr)
             : FEdGraphSchemaAction(FText::FromString(Group),
@@ -322,6 +353,8 @@ namespace FlowIOEditor
             FFlowIONode Rule;
             Rule.Op = Op;
             Rule.Variable = Variable;
+            Rule.Reference=Reference;
+            Rule.Stage=Stage;
             auto* Node = CastChecked<UFlowIOEdGraph>(Parent)->AddRule(Rule, Location);
             if (From)
             {
@@ -344,6 +377,20 @@ void UFlowIOSchema::GetGraphContextActions(FGraphContextMenuBuilder& Builder) co
     for (EFlowEditorOp Op : {EFlowEditorOp::Entry,EFlowEditorOp::Return,EFlowEditorOp::CallSubgraph})
         Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Subgraphs")));
     const UFlowIOGraph* Asset = CastChecked<UFlowIOEdGraph>(Builder.CurrentGraph)->Asset();
+    using OpType=EFlowEditorOp;
+    for (auto Op : {OpType::OnGraphStart,OpType::CustomEvent,OpType::OnStateChanged})
+        Builder.AddAction(MakeShared<FAddAction>(Op,TEXT("Mission")));
+    for (const auto& N:Asset->Nodes)
+    {
+        if (N.Op==OpType::CustomEvent && !N.Port.Id.IsNone())
+            Builder.AddAction(MakeShared<FAddAction>(OpType::CallEvent,N.Port.Id.ToString(),N.Id,NAME_None));
+        if (N.Op==OpType::Listener)
+            for (auto Op:{OpType::EnableListener,OpType::DisableListener})
+                Builder.AddAction(MakeShared<FAddAction>(Op,N.TargetName.ToString()+TEXT(".")+N.Port.Id.ToString()+TEXT("  ")+N.Id.ToString().Left(5),N.Id,NAME_None));
+    }
+    for (FName Stage:Asset->MissionStates)
+        for (auto Op:{OpType::SetMissionState,OpType::IsMissionState})
+            Builder.AddAction(MakeShared<FAddAction>(Op,Stage.ToString(),FGuid(),Stage));
     for (const auto& Var : Asset->Variables)
         for (EFlowEditorOp Op : {EFlowEditorOp::Get, EFlowEditorOp::Set})
             Builder.AddAction(MakeShared<FAddAction>(Op, TEXT("Variables"), &Var));
@@ -363,7 +410,8 @@ const FPinConnectionResponse UFlowIOSchema::CanCreateConnection(const UEdGraphPi
     auto* Canvas = CastChecked<UFlowIOEdGraph>(A->GetOwningNode()->GetGraph());
     if (B->GetOwningNode()->GetGraph() != Canvas) return Reject(TEXT("Different graphs"));
     // Validate the candidate against the same rules as the runtime without mutating the asset.
-    const FFlowIOLink Candidate{A->GetOwningNode()->NodeGuid, A->PinName, B->GetOwningNode()->NodeGuid, B->PinName};
+    const auto Source=UFlowIOEdNode::Endpoint(A), Target=UFlowIOEdNode::Endpoint(B);
+    const FFlowIOLink Candidate{Source.Key,Source.Value,Target.Key,Target.Value};
     FFlowIOPlan Plan;
     if (!Canvas->Asset()->Compile(Plan, &Candidate)) return Reject(Plan.Error);
     return FPinConnectionResponse(CONNECT_RESPONSE_MAKE, FText::GetEmpty());
@@ -378,6 +426,30 @@ FConnectionDrawingPolicy* UFlowIOSchema::CreateConnectionDrawingPolicy(int32 Bac
     const FSlateRect& Clip, FSlateWindowElementList& Draw, UEdGraph* Graph) const
 {
     return new FWirePolicy(Back, Front, Zoom, Clip, Draw);
+}
+
+void UFlowIOSchema::OnPinConnectionDoubleCicked(UEdGraphPin* A,UEdGraphPin* B,const FVector2f& Position) const
+{
+    if (!A || !B || !A->LinkedTo.Contains(B)) return;
+    if (A->Direction==EGPD_Input) Swap(A,B);
+    auto* Canvas=CastChecked<UFlowIOEdGraph>(A->GetOwningNode()->GetGraph());
+    FScopedTransaction Tx(INVTEXT("Insert FlowIO reroute"));
+    Canvas->Modify();
+    FFlowIONode Knot;
+    Knot.Op=EFlowIOOp::Reroute;
+    Knot.bExecWire=A->PinType.PinCategory=="exec";
+    for (int32 I=0;I<=int32(EFlowIOType::GameplayTag);++I)
+        if (Category(EFlowIOType(I))==A->PinType.PinCategory) Knot.WireType=EFlowIOType(I);
+    {
+        TGuardValue<bool> Guard(Canvas->bUpdating,true);
+        auto* Node=Canvas->AddRule(Knot,Position-FVector2f(23,12));
+        A->Modify(); B->Modify();
+        A->BreakLinkTo(B);
+        A->MakeLinkTo(Node->FindPinChecked(FName("In")));
+        Node->FindPinChecked(FName("Out"))->MakeLinkTo(B);
+    }
+    Canvas->Store();
+    Canvas->NotifyGraphChanged();
 }
 
 void UFlowIOSchema::TrySetDefaultValue(UEdGraphPin& Pin, const FString& Value, bool bMarkAsModified) const
@@ -400,7 +472,7 @@ void UFlowIOEdNode::AllocateDefaultPins()
         Names.Add(Desc.Name);
         UEdGraphPin* Pin = CreatePin(Desc.bInput ? EGPD_Input : EGPD_Output,
             Desc.bExec ? FName("exec") : Category(Desc.Type), Desc.Name);
-        Pin->bDefaultValueIsIgnored = Desc.bExec;
+        Pin->bDefaultValueIsIgnored = Desc.bExec || Rule.Op==EFlowIOOp::Reroute;
         if (!Desc.bExec && Desc.bInput)
         {
             auto V = Rule.Defaults.FindRef(Desc.Name);
@@ -440,7 +512,11 @@ TSharedPtr<SGraphNode> UFlowIOEdNode::CreateVisualWidget()
 
 FLinearColor UFlowIOEdNode::GetNodeTitleColor() const
 {
+    if (IsBlock()) return FLinearColor(.07f,.38f,.42f);
     if (Rule.Op == EFlowEditorOp::Entry || Rule.Op == EFlowEditorOp::Return || Rule.Op == EFlowEditorOp::CallSubgraph) return FLinearColor(.32f,.11f,.49f);
+    if (Rule.LocalRoot()) return FLinearColor(.57f,.075f,.26f);
+    if (Rule.Op==EFlowEditorOp::CallEvent) return FLinearColor(.39f,.12f,.62f);
+    if (Rule.Op==EFlowEditorOp::SetMissionState || Rule.Op==EFlowEditorOp::IsMissionState) return FLinearColor(.03f,.32f,.38f);
     if (Rule.IsEvent()) return FLinearColor(.65f,.055f,.095f);
     if (Rule.Op == EFlowEditorOp::CallInput) return FLinearColor(.025f,.38f,.23f);
     if (Rule.Op == EFlowEditorOp::Delay || Rule.Op == EFlowEditorOp::Timer || Rule.Op == EFlowEditorOp::WaitForOutput) return GetGraph() && Canvas()->PendingNodes.Contains(NodeGuid) ?
@@ -451,7 +527,19 @@ FLinearColor UFlowIOEdNode::GetNodeTitleColor() const
 
 FText UFlowIOEdNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
 {
+    if (IsBlock()) return FText::FromString(BlockName);
     FString Title = Label(Rule.Op).ToString();
+    if (Rule.Op==EFlowEditorOp::CustomEvent) Title+=TEXT("   /   ")+Rule.Port.Id.ToString();
+    if (Rule.Op==EFlowEditorOp::IsMissionState || Rule.Op==EFlowEditorOp::SetMissionState)
+        Title+=TEXT("   /   ")+Rule.Stage.ToString();
+    if (Rule.Reference.IsValid())
+    {
+        const auto* N=Canvas()->Asset()->FindNode(Rule.Reference);
+        Title+=TEXT("   /   ");
+        if (!N) Title+=TEXT("[missing]");
+        else if (N->Op==EFlowEditorOp::Listener) Title+=N->TargetName.ToString()+TEXT(".")+N->Port.Id.ToString();
+        else Title+=N->Port.Id.ToString();
+    }
     if (Rule.Op == EFlowEditorOp::CallInput && Rule.DeliveryMode != EFlowIODeliveryMode::Immediate)
         Title = FString::Printf(TEXT("%s  ·  %.3g s"),
             Rule.DeliveryMode == EFlowIODeliveryMode::WaitForTarget ? TEXT("Wait for Target") : TEXT("Remember State"), Rule.Lifetime);
@@ -493,10 +581,13 @@ void UFlowIOEdGraph::Store()
     if (bUpdating || GIsTransacting) return;
     auto* Model = Asset();
     Model->Modify();
+    TMap<FGuid,int32> Order;
+    if (Hidden.Num())
+        for (int32 I=0;I<Model->Nodes.Num();++I) Order.Add(Model->Nodes[I].Id,I);
     Model->Nodes.Reset();
     Model->Links.Reset();
     Model->Comments.Reset();
-    for (UEdGraphNode* Base : Nodes)
+    for (UEdGraphNode* Base : AllNodes())
     {
         if (auto* Comment = Cast<UFlowIOCommentNode>(Base))
         {
@@ -504,22 +595,48 @@ void UFlowIOEdGraph::Store()
             continue;
         }
         auto* Node = CastChecked<UFlowIOEdNode>(Base);
-        Node->Rule.Position = FIntPoint(Node->NodePosX, Node->NodePosY);
-        Model->Nodes.Add(Node->Rule);
+        if (Node->IsBlock()) Node->UpdateBlockPosition();
+        else
+        {
+            Node->Rule.Position = FIntPoint(Node->NodePosX, Node->NodePosY);
+            Model->Nodes.Add(Node->Rule);
+        }
         for (const auto* Out : Node->Pins)
         {
             if (Out->Direction != EGPD_Output) continue;
             for (const auto* In : Out->LinkedTo)
-                Model->Links.Add({Node->NodeGuid, Out->PinName, In->GetOwningNode()->NodeGuid, In->PinName});
+            {
+                const auto A=UFlowIOEdNode::Endpoint(Out), B=UFlowIOEdNode::Endpoint(In);
+                Model->Links.Add({A.Key,A.Value,B.Key,B.Value});
+            }
         }
     }
+    if (Order.Num()) Model->Nodes.StableSort([&](const auto& A,const auto& B)
+    {
+        return (Order.Contains(A.Id)?Order[A.Id]:MAX_int32)<(Order.Contains(B.Id)?Order[B.Id]:MAX_int32);
+    });
     OnStored.ExecuteIfBound();
 }
 
 static void RestoreWires(UFlowIOEdGraph& Canvas)
 {
     TMap<FGuid, UEdGraphNode*> Lookup;
-    for (UEdGraphNode* Node : Canvas.Nodes) Lookup.Add(Node->NodeGuid, Node);
+    for (UEdGraphNode* Node : Canvas.AllNodes()) Lookup.Add(Node->NodeGuid, Node);
+    TMap<FGuid,UFlowIOEdNode*> Blocks;
+    for (const auto& B:Canvas.Asset()->Blocks)
+        if (auto* Block=Cast<UFlowIOEdNode>(Lookup.FindRef(B.Id)))
+            for (FGuid Id:B.Members) Blocks.Add(Id,Block);
+    auto Project=[&](UEdGraphPin* Pin,UFlowIOEdNode* Block)
+    {
+        if (!Block) return Pin;
+        const FName Key(*(Pin->GetOwningNode()->NodeGuid.ToString()+TEXT("_")+Pin->PinName.ToString()));
+        if (auto* Existing=Block->FindPin(Key)) return Existing;
+        auto* Proxy=Block->CreatePin(Pin->Direction,Pin->PinType,Key);
+        Proxy->bDefaultValueIsIgnored=true;
+        Proxy->PinFriendlyName=FText::FromName(Pin->PinName);
+        Block->Boundary.Add(Key,{Pin->GetOwningNode()->NodeGuid,Pin->PinName});
+        return Proxy;
+    };
     for (const auto& Edge : Canvas.Asset()->Links)
     {
         auto* A = Lookup.FindRef(Edge.From);
@@ -527,16 +644,48 @@ static void RestoreWires(UFlowIOEdGraph& Canvas)
         if (!A || !B) continue;
         auto* Out = A->FindPin(Edge.Output, EGPD_Output);
         auto* In = B->FindPin(Edge.Input, EGPD_Input);
-        if (Out && In && Out->PinType.PinCategory == In->PinType.PinCategory) Out->MakeLinkTo(In, false);
+        if (!Out || !In) continue;
+        // A signature edit can affect multiple remote branches. Keep mismatched event
+        // wires visible until the designer fixes the type or disconnects the wire.
+        if (Out->PinType.PinCategory!=In->PinType.PinCategory &&
+            CastChecked<UFlowIOEdNode>(A)->Rule.Op!=EFlowIOOp::CustomEvent &&
+            CastChecked<UFlowIOEdNode>(B)->Rule.Op!=EFlowIOOp::CallEvent) continue;
+        auto* X=Blocks.FindRef(Edge.From);
+        auto* Y=Blocks.FindRef(Edge.To);
+        if (X!=Y) { Out=Project(Out,X); In=Project(In,Y); }
+        Out->MakeLinkTo(In,false);
     }
+    // Place execution pins above the data pins on collapsed blocks.
+    for (UEdGraphNode* Base : Canvas.Nodes)
+        if (auto* Block=Cast<UFlowIOEdNode>(Base); Block && Block->IsBlock())
+            Block->Pins.StableSort([](const UEdGraphPin& A,const UEdGraphPin& B)
+            {
+                return A.PinType.PinCategory=="exec" && B.PinType.PinCategory!="exec";
+            });
 }
 
 void UFlowIOEdGraph::Rebuild()
 {
     TGuardValue<bool> Guard(bUpdating, true);
     Nodes.Reset();
+    Hidden.Reset();
     for (const auto& Rule : Asset()->Nodes)
         AddRule(Rule, FVector2f(Rule.Position.X, Rule.Position.Y));
+    for (const auto& B:Asset()->Blocks)
+    {
+        Nodes.RemoveAll([&](UEdGraphNode* N)
+        {
+            if (!B.Members.Contains(N->NodeGuid)) return false;
+            Hidden.Add(N);
+            return true;
+        });
+        auto* Proxy=NewObject<UFlowIOEdNode>(this,NAME_None,RF_Transactional|RF_Transient);
+        Proxy->NodeGuid=B.Id;
+        Proxy->Rule.Op=EFlowIOOp::OnGraphStart;
+        Proxy->BlockName=FString::Printf(TEXT("%s    ·    %d nodes"),*B.Name,B.Members.Num());
+        Proxy->SetPosition(FVector2f(B.Position));
+        Nodes.Add(Proxy);
+    }
     for (const auto& Comment : Asset()->Comments) AddComment(Comment);
     RestoreWires(*this);
     NotifyGraphChanged();
@@ -544,16 +693,22 @@ void UFlowIOEdGraph::Rebuild()
 
 void UFlowIOEdGraph::RefreshPins()
 {
-    if (bUpdating) return;
+    if (bUpdating || GIsTransacting) return;
+    // Publish changed event signatures before allocating pins on their callers.
+    Asset()->Modify();
+    for (UEdGraphNode* Base:Nodes)
+        if (auto* N=Cast<UFlowIOEdNode>(Base); N && N->Rule.Op==EFlowIOOp::CustomEvent)
+            if (auto* Def=Asset()->Nodes.FindByPredicate([&](const auto& R){ return R.Id==N->NodeGuid; })) Def->Port=N->Rule.Port;
     {
         TGuardValue<bool> Guard(bUpdating, true);
-        for (UEdGraphNode* Base : Nodes)
+        for (UEdGraphNode* Base : AllNodes())
         {
             auto* Node = Cast<UFlowIOEdNode>(Base);
             if (!Node) continue;
             Node->Modify();
             for (auto* Pin : Node->Pins) Pin->BreakAllPinLinks(false);
             while (!Node->Pins.IsEmpty()) Node->RemovePin(Node->Pins.Last());
+            if (Node->IsBlock()) { Node->Boundary.Reset(); continue; }
             Node->AllocateDefaultPins();
             for (auto It = Node->Rule.Defaults.CreateIterator(); It; ++It)
             {

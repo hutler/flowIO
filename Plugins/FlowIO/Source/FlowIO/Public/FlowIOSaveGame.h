@@ -50,6 +50,8 @@ USTRUCT()
 struct FFlowIOFrameSave
 {
     GENERATED_BODY()
+    UPROPERTY() FName MissionState;
+    UPROPERTY() TMap<FGuid,bool> ListenerStates;
     UPROPERTY() TMap<FGuid,FFlowIOValue> Variables;
     UPROPERTY() TMap<FGuid,int32> State;
     UPROPERTY() TMap<FGuid,EFlowIOOp> Kinds;

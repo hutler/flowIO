@@ -17,6 +17,14 @@ public:
     UFlowIOGraph* Asset() const { return GetTypedOuter<UFlowIOGraph>(); }
     bool bUpdating = false;
     FSimpleDelegate OnStored;
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UEdGraphNode>> Hidden;
+    TArray<TObjectPtr<UEdGraphNode>> AllNodes() const
+    {
+        auto Result=Nodes;
+        Result.Append(Hidden);
+        return Result;
+    }
     TSet<TPair<FGuid,FName>> HotOutputs;
     TSet<TPair<FGuid,FName>> RecordedOutputs;
     bool bTracing = false;
@@ -38,6 +46,13 @@ class UFlowIOEdNode : public UEdGraphNode
 public:
     UPROPERTY(EditAnywhere, Category="Node", meta=(ShowOnlyInnerProperties))
     FFlowIONode Rule;
+
+    // A block projects only its external pins. Its members stay in the original graph.
+    FString BlockName;
+    TMap<FName,TPair<FGuid,FName>> Boundary;
+    bool IsBlock() const { return !BlockName.IsEmpty(); }
+    static TPair<FGuid,FName> Endpoint(const UEdGraphPin* Pin);
+    void UpdateBlockPosition();
 
     UFlowIOEdGraph* Canvas() const { return CastChecked<UFlowIOEdGraph>(GetGraph()); }
     virtual void AllocateDefaultPins() override;
@@ -68,6 +83,7 @@ class UFlowIOSchema : public UEdGraphSchema
     GENERATED_BODY()
 
 public:
+    virtual void OnPinConnectionDoubleCicked(UEdGraphPin* A,UEdGraphPin* B,const FVector2f& Position) const override;
     virtual void GetGraphContextActions(FGraphContextMenuBuilder& Builder) const override;
     virtual const FPinConnectionResponse CanCreateConnection(const UEdGraphPin* A, const UEdGraphPin* B) const override;
     virtual FLinearColor GetPinTypeColor(const FEdGraphPinType& Type) const override;

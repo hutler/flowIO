@@ -9,7 +9,9 @@ enum class EFlowIOOp : uint8
 {
     OnOutput, Listener, CallInput, Sequence, Delay, Branch, Get, Set, Compare, And,
     Gate, Counter, DoOnce, Timer, WaitForOutput,
-    Entry, Return, CallSubgraph
+    Entry, Return, CallSubgraph,
+    OnGraphStart, CustomEvent, CallEvent, OnStateChanged, SetMissionState, IsMissionState,
+    EnableListener, DisableListener, Reroute
 };
 
 UENUM()
@@ -67,8 +69,25 @@ struct FLOWIO_API FFlowIONode
     UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput", EditConditionHides))
     bool bGlobal = false;
 
-    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput || Op == EFlowIOOp::Entry || Op == EFlowIOOp::Return", EditConditionHides))
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::OnOutput || Op == EFlowIOOp::Listener || Op == EFlowIOOp::CallInput || Op == EFlowIOOp::WaitForOutput || Op == EFlowIOOp::Entry || Op == EFlowIOOp::Return || Op == EFlowIOOp::CustomEvent", EditConditionHides))
     FFlowIOPort Port;
+
+    // Persistent link to a CustomEvent or Listener in the same graph.
+    UPROPERTY()
+    FGuid Reference;
+
+    UPROPERTY(EditAnywhere, Category="Mission", meta=(EditCondition="Op == EFlowIOOp::SetMissionState || Op == EFlowIOOp::IsMissionState",EditConditionHides))
+    FName Stage;
+
+    UPROPERTY(EditAnywhere, Category="Mission", meta=(EditCondition="Op == EFlowIOOp::Listener", EditConditionHides))
+    bool bInitiallyEnabled = true;
+
+    UPROPERTY()
+    bool bExecWire = true;
+    UPROPERTY()
+    EFlowIOType WireType = EFlowIOType::Bool;
+
+    bool LocalRoot() const { return Op==EFlowIOOp::OnGraphStart || Op==EFlowIOOp::CustomEvent || Op==EFlowIOOp::OnStateChanged; }
 
     UPROPERTY(EditAnywhere, Category="Subgraph", meta=(EditCondition="Op == EFlowIOOp::CallSubgraph", EditConditionHides))
     TObjectPtr<class UFlowIOGraph> Subgraph;
@@ -150,6 +169,9 @@ struct FLOWIO_API FFlowIOPlan
     TMap<FSocket, FSocket> Next;
     TMap<FSocket, FSocket> Sources;
     TArray<int32> Events;
+    TMap<int32,int32> References;
+    int32 StartNode = INDEX_NONE;
+    TArray<int32> StateEvents;
     int32 Entry = INDEX_NONE;
     int32 Return = INDEX_NONE;
     FGuid ErrorNode;
@@ -173,6 +195,25 @@ struct FLOWIO_API FFlowIOComment
     UPROPERTY() bool bTintBubble = false;
 };
 
+USTRUCT()
+struct FLOWIO_API FFlowIOBookmark
+{
+    GENERATED_BODY()
+    UPROPERTY() FString Name;
+    UPROPERTY() FVector2f Origin=FVector2f::ZeroVector;
+    UPROPERTY() float Zoom=1;
+};
+
+USTRUCT()
+struct FLOWIO_API FFlowIOBlock
+{
+    GENERATED_BODY()
+    UPROPERTY() FGuid Id;
+    UPROPERTY() FString Name;
+    UPROPERTY() FIntPoint Position=FIntPoint::ZeroValue;
+    UPROPERTY() TArray<FGuid> Members;
+};
+
 UCLASS(BlueprintType)
 class FLOWIO_API UFlowIOGraph : public UObject
 {
@@ -185,6 +226,15 @@ public:
     UPROPERTY(EditAnywhere, Category="Variables", meta=(TitleProperty="Name"))
     TArray<FFlowIOVariable> Variables;
 
+    // Ordered stage names. A fresh mission begins at the first one.
+    UPROPERTY(EditAnywhere, Category="Mission")
+    TArray<FName> MissionStates;
+
+    const FFlowIONode* FindNode(FGuid Id) const
+    {
+        return Nodes.FindByPredicate([Id](const FFlowIONode& N){return N.Id==Id;});
+    }
+
     UPROPERTY()
     TArray<FFlowIONode> Nodes;
 
@@ -194,6 +244,12 @@ public:
 #if WITH_EDITORONLY_DATA
     UPROPERTY()
     TArray<FFlowIOComment> Comments;
+
+    UPROPERTY()
+    TArray<FFlowIOBookmark> Bookmarks;
+
+    UPROPERTY()
+    TArray<FFlowIOBlock> Blocks;
 #endif
 
     const FFlowIOVariable* FindVariable(FGuid Id) const;

@@ -28,6 +28,7 @@ namespace
         const TMap<FGuid, FFlowIOValue>& Variables;
         const FFlowIOEvent& Event;
         const TMap<FGuid,FFlowIOPayload>* Results;
+        FName Stage;
         TMap<FSocket, FFlowIOValue> Cache;
 
         FFlowIOValue Read(int32 Index, FName Pin, EFlowIOType Type)
@@ -42,12 +43,13 @@ namespace
             if (const auto* Value = Cache.Find(*Source)) return *Value;
             const auto& N = Asset.Nodes[Source->Key];
             FFlowIOValue V;
-            if (N.IsEvent() || N.Op == E::Entry) V = Event.Data.Fields.FindRef(Source->Value);
+            if (N.IsEvent() || N.LocalRoot() || N.Op == E::Entry) V = Event.Data.Fields.FindRef(Source->Value);
             else if (N.Op == E::CallSubgraph)
             {
                 if (auto* Payload = Results ? Results->Find(N.Id) : nullptr)
                     V = Payload->Fields.FindRef(Source->Value);
             }
+            else if (N.Op==E::IsMissionState) V.BoolValue=Stage==N.Stage;
             else if (N.Op == E::Get) V = Variables.FindRef(N.Variable);
             else if (N.Op == E::And)
             {
@@ -161,6 +163,8 @@ bool AFlowIOGraphActor::Start()
     Active = NewObject<UFlowIOGraph>(this, NAME_None, RF_Transient);
     Active->Nodes = Graph->Nodes;
     Active->Variables = Graph->Variables;
+    Active->MissionStates=Graph->MissionStates;
+    if (Active->MissionStates.Num()) MissionState=Active->MissionStates[0];
 #if WITH_EDITOR
     // Freeze nested definitions too. A designer can change a child's signature
     // while the caller is suspended. Preserve GUIDs for traces and bindings.
@@ -181,6 +185,7 @@ bool AFlowIOGraphActor::Start()
                     Copy->Nodes = Call.Subgraph->Nodes;
                     Copy->Links = Call.Subgraph->Links;
                     Copy->Variables = Call.Subgraph->Variables;
+                    Copy->MissionStates = Call.Subgraph->MissionStates;
                     Pending.Add(Copy);
                 }
                 Call.Subgraph = Copy;
@@ -199,6 +204,7 @@ bool AFlowIOGraphActor::Start()
     for (int32 I : Plan.Events)
     {
         const auto& Node = Active->Nodes[I];
+        if (Node.Op==E::Listener && !Node.bInitiallyEnabled) { DisabledListeners.Add(Node.Id); continue; }
         if (Node.Op == E::OnOutput) Attach(I, nullptr);
         else for (const auto& Weak : WorldIO->FindTargets(Node.TargetName, AddressScope(Node)))
             if (Weak.IsValid()) Attach(I, Weak.Get());
@@ -206,7 +212,44 @@ bool AFlowIOGraphActor::Start()
     FFlowIORootSave Root;
     if (!PersistentId.IsNone() && WorldIO->Dormant.RemoveAndCopyValue({ActiveScope,PersistentId},Root))
         RestoreFrame(Root,0);
+    else if (Plan.StartNode!=INDEX_NONE)
+    {
+        // Defer until level actors have registered their ports and bound BeginPlay handlers.
+        StartHandle=GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this,[this,Epoch=Generation]
+        {
+            if (!Active || Epoch!=Generation) return;
+            auto Event=MakeShared<FFlowIOEvent>();
+            Event->ChainId=FGuid::NewGuid();
+            Event->Output="OnGraphStart";
+            Event->Source=this;
+            Event->SourceScope=ActiveScope;
+            Run({Plan.StartNode,Event,{},NAME_None});
+        }));
+    }
     return true;
+}
+
+void AFlowIOGraphActor::SetListenerEnabled(int32 Index,bool Enabled)
+{
+    const auto& N=Active->Nodes[Index];
+    if (Enabled)
+    {
+        if (!DisabledListeners.Remove(N.Id)) return;
+        auto* IO=GetWorld()->GetSubsystem<UFlowIOWorldSubsystem>();
+        for (auto C:IO->FindTargets(N.TargetName,AddressScope(N))) if (C.IsValid()) Attach(Index,C.Get());
+        return;
+    }
+    DisabledListeners.Add(N.Id);
+    Bindings.RemoveAll([&](const FBinding& Binding)
+    {
+        if (Binding.Node!=Index) return false;
+        if (auto* L=Binding.Listener.Get())
+        {
+            L->StopListening();
+            Listeners.RemoveSingleSwap(L);
+        }
+        return true;
+    });
 }
 
 void AFlowIOGraphActor::RegistrationChanged(UFlowIOComponent* Component, bool bAdded)
@@ -238,6 +281,7 @@ void AFlowIOGraphActor::RegistrationChanged(UFlowIOComponent* Component, bool bA
 void AFlowIOGraphActor::Attach(int32 I, UFlowIOComponent* Component)
 {
     const auto& Node = Active->Nodes[I];
+    if (DisabledListeners.Contains(Node.Id)) return;
     if (Component && !Component->FindOutput(Node.Port.Id)) return;
     UClass* Class = Component ? Node.ListenerClass.Get() : UFlowIOListener::StaticClass();
     UFlowIOListener* L = NewObject<UFlowIOListener>(this, Class);
@@ -259,9 +303,12 @@ void AFlowIOGraphActor::Stop()
     for (UFlowIOListener* L : Listeners) L->StopListening();
     Listeners.Reset();
     Bindings.Reset();
+    DisabledListeners.Reset();
+    MissionState=NAME_None;
     if (UWorld* World = GetWorld())
     {
         if (auto* IO = World->GetSubsystem<UFlowIOWorldSubsystem>()) IO->RegistrationChanged.RemoveAll(this);
+        World->GetTimerManager().ClearTimer(StartHandle);
         for (auto& Timer : Timers) World->GetTimerManager().ClearTimer(Timer.Value);
     }
     OnReturn = nullptr;
@@ -283,6 +330,7 @@ void AFlowIOGraphActor::OnEvent(const FFlowIOEvent& Event, int32 Index)
 {
     if (!Active || !Active->Nodes.IsValidIndex(Index)) return;
     const auto& Node = Active->Nodes[Index];
+    if (DisabledListeners.Contains(Node.Id)) return;
     if (!Node.Port.Accepts(Event.Data))
     {
         LastError = FString::Printf(TEXT("Incompatible event data at %s.%s"), *Node.TargetName.ToString(), *Node.Port.Id.ToString());
@@ -316,6 +364,7 @@ void AFlowIOGraphActor::Record(const FStep& Step, const FString& Info)
     FString Action = StaticEnum<EFlowIOOp>()->GetNameStringByValue(static_cast<int64>(N.Op));
     if (N.IsEvent() || N.Op == EFlowIOOp::CallInput)
         Action += TEXT("   ") + N.TargetName.ToString() + TEXT(".") + N.Port.Id.ToString();
+    if (N.Op==E::CustomEvent) Action+=TEXT("   ")+N.Port.Id.ToString();
     Trace.Add({++TraceSerial, GetWorld()->GetTimeSeconds(), Step.Event->ChainId, N.Id,
         Step.Previous, Step.PreviousPin, MoveTemp(Action), Info});
 }
@@ -396,9 +445,51 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
     const int32 I = Step.Index;
     const auto& Node = Active->Nodes[I];
     auto Advance = [&](FName Pin) { Follow(Step, Pin); };
-    FInputs Inputs{*Active, Plan, Variables, *Step.Event, Step.Results.Get(), {}};
+    FInputs Inputs{*Active, Plan, Variables, *Step.Event, Step.Results.Get(), MissionState, {}};
     switch (Node.Op)
     {
+    case E::EnableListener:
+    case E::DisableListener:
+    {
+        int32 Index=Plan.References.FindChecked(I);
+        SetListenerEnabled(Index,Node.Op==E::EnableListener);
+        if (bTracing) Record(Step,Active->Nodes[Index].TargetName.ToString());
+        break;
+    }
+    case E::CallEvent:
+    {
+        const int32 Index=Plan.References.FindChecked(I);
+        const auto& Def=Active->Nodes[Index];
+        auto Local=MakeShared<FFlowIOEvent>(*Step.Event);
+        Local->Data.Fields.Reset();
+        for (const auto& Field:Def.Port.Fields)
+            Local->Data.Fields.Add(Field.Key,Inputs.Read(I,Field.Key,Field.Value));
+        if (bTracing) Record(Step,Def.Port.Id.ToString());
+        Run({Index,Local,Node.Id,"Event"});
+        break;
+    }
+    case E::SetMissionState:
+    {
+        const FName Old=MissionState;
+        MissionState=Node.Stage;
+        if (bTracing) Record(Step,Old.ToString()+TEXT(" -> ")+MissionState.ToString());
+        if (Old!=MissionState)
+        {
+            auto Changed=MakeShared<FFlowIOEvent>(*Step.Event);
+            Changed->Data.Fields.Reset();
+            for (const FName Key : {FName("Previous"),FName("Current")})
+            {
+                auto& V=Changed->Data.Fields.Add(Key);
+                V.Type=EFlowIOType::Name;
+                V.NameValue=Key=="Previous"?Old:MissionState;
+            }
+            for (int32 Index:Plan.StateEvents) Run({Index,Changed,Node.Id,"Changed"});
+        }
+        break;
+    }
+    case E::OnGraphStart:
+    case E::OnStateChanged:
+    case E::CustomEvent:
     case E::OnOutput:
     case E::Listener:
         if (bTracing)

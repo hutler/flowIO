@@ -58,6 +58,8 @@ void FFlowIORouteIndex::Read(AFlowIOGraphActor* Runner)
         if (Pins.ContainsByPredicate([&](const auto& P){return !P.bInput && P.bExec && P.Name == Link.Output;}))
             Next.FindOrAdd(Link.From).Add(Link.To);
     }
+    for (const auto& N:Asset->Nodes)
+        if (N.Op==EOp::CallEvent && Nodes.Contains(N.Reference)) Next.FindOrAdd(N.Id).AddUnique(N.Reference);
     for (const auto& Event : Asset->Nodes)
     {
         if (!Event.IsEvent()) continue;

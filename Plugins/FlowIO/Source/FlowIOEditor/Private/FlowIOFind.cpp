@@ -55,7 +55,7 @@ void SFlowIOWorkspace::RefreshMatches()
     FindBox->GetText().ToString().ParseIntoArrayWS(Tokens);
     if (Tokens.IsEmpty()) return;
     for (auto& Token : Tokens) Token.ToUpperInline();
-    for (UEdGraphNode* Node : Canvas->Nodes)
+    for (UEdGraphNode* Node : Canvas->AllNodes())
     {
         FString Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString().Replace(TEXT("\n"),TEXT("    "));
         FString Info;

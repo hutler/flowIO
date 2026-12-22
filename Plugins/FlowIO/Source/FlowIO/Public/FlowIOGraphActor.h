@@ -62,6 +62,11 @@ public:
     UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Transient, Category="FlowIO")
     FString LastError;
 
+    UPROPERTY(VisibleInstanceOnly,BlueprintReadOnly,Transient,Category="FlowIO|Mission")
+    FName MissionState;
+
+    void SetListenerEnabled(int32 Index,bool Enabled);
+
     void SetTracing(bool bEnabled);
     bool IsTracing() const { return bTracing; }
     const TArray<FFlowIOTraceEntry>& GetTrace() const { return Trace; }
@@ -100,6 +105,8 @@ private:
         TWeakObjectPtr<UFlowIOListener> Listener;
     };
     TArray<FBinding> Bindings;
+    TSet<FGuid> DisabledListeners;
+    FTimerHandle StartHandle;
     FName ActiveScope;
     FName AddressScope(const FFlowIONode& N) const { return N.bGlobal ? NAME_None : ActiveScope; }
     FFlowIOPlan Plan;

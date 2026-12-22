@@ -1,5 +1,6 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "SFlowIORoutes.h"
+#include "FileHelpers.h"
 #include "FlowIOAssetEditor.h"
 #include "FlowIOGraphActor.h"
 #include "FlowIOComponent.h"
@@ -219,11 +220,18 @@ namespace FlowIOExamples
                 }
                 Workspace = SNew(SFlowIOWorkspace, Graph.Get());
                 if (bAnnotated) Workspace->FindInGraph(TEXT("reinforcement"));
-                Window = SNew(SWindow).ClientSize(FVector2f(1720, 832)).AdjustInitialSizeAndPositionForDPIScale(false)
+                Window = SNew(SWindow).ClientSize(Graph->GetName().StartsWith(TEXT("FG_Mission")) ? FVector2f(2048,1272) : FVector2f(1720, 832)).AdjustInitialSizeAndPositionForDPIScale(false)
                     .AutoCenter(EAutoCenter::None).SaneWindowPlacement(false)
                     .CreateTitleBar(false).UseOSWindowBorder(false).SizingRule(ESizingRule::FixedSize)[Workspace.ToSharedRef()];
                 FSlateApplication::Get().AddWindow(Window.ToSharedRef());
-                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" || Graph->GetFName()=="FG_DoorState" ? 1 : 0], true);
+                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" || Graph->GetFName()=="FG_DoorState" ? 1 : Graph->GetFName()=="FG_Mission_01" ? 11 : 0], true);
+                if (Graph->GetFName()=="FG_Mission_Block")
+                {
+                    Workspace->GraphView->ClearSelectionSet();
+                    for (int I:{7,8,9}) Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[I],true);
+                    Workspace->CollapseSelection(TEXT("Check squad and disarm"));
+                    Workspace->FindInGraph(TEXT("AreaClear"));
+                }
                 if (bBreakpoint) Workspace->ToggleBreakpoints();
                 Workspace->GraphView->ZoomToFit(false);
                 Start = FPlatformTime::Seconds();
@@ -310,6 +318,20 @@ namespace FlowIOExamples
     };
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOMissionOverview,"FlowIO.Mission.Overview",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOMissionOverview::RunTest(const FString&)
+{
+    if (!FParse::Param(FCommandLine::Get(),TEXT("FlowIOCapture"))) return true;
+    if (!FEditorFileUtils::LoadMap(TEXT("/Game/FlowIOExamples/Mission_01"),false,true)) return false;
+    auto* Asset=LoadObject<UFlowIOGraph>(nullptr,TEXT("/Game/FlowIOExamples/FG_Mission_01.FG_Mission_01"));
+    if (!Asset) return false;
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Asset));
+    auto* Draft=DuplicateObject<UFlowIOGraph>(Asset,GetTransientPackage(),"FG_Mission_Block");
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Draft));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOTraceTest, "FlowIO.Editor.PIE",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -373,7 +395,12 @@ bool FFlowIOAuthoringTest::RunTest(const FString& Parameters)
         Canvas->Rebuild();
         FGraphContextMenuBuilder Menu(Canvas);
         Canvas->GetSchema()->GetGraphContextActions(Menu);
-        TestEqual(TEXT("Menu includes variable actions"), Menu.GetNumActions(), bSquad ? 18 : 16);
+        TMap<FString,int32> Categories;
+        for (int32 I=0;I<Menu.GetNumActions();++I)
+            ++Categories.FindOrAdd(Menu.GetSchemaAction(I)->GetCategory().ToString());
+        TestEqual(TEXT("Variable actions"),Categories.FindRef(TEXT("Variables")),bSquad ? 2 : 0);
+        TestEqual(TEXT("Mission events and controls for each listener"),Categories.FindRef(TEXT("Mission")),bSquad ? 5 : 3);
+        TestEqual(TEXT("Built-in actions"),Menu.GetNumActions()-Categories.FindRef(TEXT("Variables"))-Categories.FindRef(TEXT("Mission")),16);
         Canvas->RefreshPins();
         TestEqual(TEXT("Reconstruct preserves wires"), Asset->Links.Num(), bSquad ? 9 : 2);
         auto* From = Canvas->Nodes[0]->FindPinChecked(FName("Out"));

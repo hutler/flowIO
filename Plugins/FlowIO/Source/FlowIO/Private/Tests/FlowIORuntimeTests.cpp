@@ -1126,4 +1126,152 @@ bool FFlowIOSaveCheck::RunTest(const FString&)
     return true;
 }
 
+namespace FlowIOTests
+{
+    class FMissionRuntime final : public IAutomationLatentCommand
+    {
+        FAutomationTestBase* T;
+        FTestWorld Scene;
+        FBuilder B;
+        AFlowIOGraphActor* Runner;
+        UFlowIOComponent *Switch, *Control;
+        int32 Starts=0,Changes=0;
+        TArray<int32> Values;
+        uint64 Frame=GFrameCounter;
+        int Phase=0;
+
+        void Press(int32 X)
+        {
+            FFlowIOPayload Data;
+            auto& V=Data.Fields.Add("Number");
+            V.Type=EFlowIOType::Integer;
+            V.IntValue=X;
+            Switch->EmitOutput("Press",Data);
+        }
+    public:
+        explicit FMissionRuntime(FAutomationTestBase* Test):T(Test)
+        {
+            Scene.World->GetTimerManager().Tick(0);
+            B.Graph->MissionStates={"Intro","Secure"};
+            B.Add(E::OnGraphStart);
+            B.Add(E::CallInput,"Log","Started");
+            auto& Button=B.Add(E::Listener,"Panel","Press");
+            Button.bInitiallyEnabled=false;
+            Button.Port.Fields.Add("Number",EFlowIOType::Integer);
+            B.Add(E::CallEvent);
+            B.Add(E::CustomEvent,NAME_None,"Send").Port.Fields.Add("Number",EFlowIOType::Integer);
+            B.Graph->Nodes[3].Reference=B.Graph->Nodes[4].Id;
+            B.Add(E::Delay).Seconds=.4f;
+            B.Add(E::CallInput,"Log","Result").Port.Fields.Add("Number",EFlowIOType::Integer);
+            B.Add(E::OnOutput,"Control","Enable");
+            B.Add(E::EnableListener).Reference=B.Graph->Nodes[2].Id;
+            B.Add(E::SetMissionState).Stage="Secure";
+            B.Add(E::OnStateChanged);
+            B.Add(E::CallInput,"Log","Change");
+            B.Add(E::OnOutput,"Control","Disable");
+            B.Add(E::DisableListener).Reference=B.Graph->Nodes[2].Id;
+            B.Link(0,1);B.Link(2,3);B.Link(2,3,"Number","Number");
+            B.Link(4,5);B.Link(5,6);B.Link(4,6,"Number","Number");
+            B.Link(7,8);B.Link(8,9);B.Link(10,11);B.Link(12,13);
+            FFlowIOPlan Plan;
+            auto& Nodes=B.Graph->Nodes;
+            Nodes[4].Port.Id=NAME_None;
+            T->TestFalse(TEXT("Reject empty event name"),B.Graph->Compile(Plan));
+            Nodes[4].Port.Id="Renamed";
+            B.Add(E::CustomEvent,NAME_None,"Renamed");
+            T->TestFalse(TEXT("Reject duplicate event"),B.Graph->Compile(Plan));
+            Nodes.Pop();
+            Nodes[4].Port.Fields.Add("In",EFlowIOType::Bool);
+            T->TestFalse(TEXT("Reject reserved field"),B.Graph->Compile(Plan));
+            Nodes[4].Port.Fields.Remove("In");
+            Nodes[4].Port.Fields["Number"]=EFlowIOType::String;
+            T->TestFalse(TEXT("Reject stale argument type"),B.Graph->Compile(Plan));
+            Nodes[4].Port.Fields["Number"]=EFlowIOType::Integer;
+            Nodes[3].Reference.Invalidate();
+            T->TestFalse(TEXT("Reject dangling caller"),B.Graph->Compile(Plan));
+            Nodes[3].Reference=Nodes[4].Id;
+            B.Graph->Links[3].To=Nodes[3].Id;
+            T->TestTrue(TEXT("Reject immediate recursive event"),!B.Graph->Compile(Plan) && Plan.Error.Contains(TEXT("Execution loop")));
+            B.Graph->Links[3].To=Nodes[5].Id;
+            auto* Log=Scene.Spawn("Log");
+            for (int I:{1,6,11}) Log->Inputs.Add(Nodes[I].Port);
+            Log->InputReceived.AddLambda([this](FName Name,const FFlowIOEvent& Event)
+            {
+                if (Name=="Started") ++Starts;
+                if (Name=="Change") ++Changes;
+                if (Name=="Result") Values.Add(Event.Data.Fields["Number"].IntValue);
+            });
+            Control=Scene.Spawn("Control",{},Nodes[7].Port);
+            Control->Outputs.Add(Nodes[12].Port);
+            Switch=Scene.Spawn("Panel",{},Nodes[2].Port);
+            Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+            Runner->Graph=B.Graph;
+            Runner->PersistentId="MissionTest";
+            Runner->SetTracing(true);
+            T->TestTrue(TEXT("Start with renamed event"),Runner->Start() && Runner->Start());
+            Press(0);
+        }
+        bool Update() override
+        {
+            if (Frame==GFrameCounter) return false;
+            Frame=GFrameCounter;
+            Scene.World->GetTimerManager().Tick(.55f);
+            auto* IO=Scene.World->GetSubsystem<UFlowIOWorldSubsystem>();
+            if (Phase++==0)
+            {
+                T->TestTrue(TEXT("Fresh start only"),Starts==1 && Values.IsEmpty() && Runner->MissionState=="Intro");
+                auto* Peer=Scene.World->SpawnActor<AFlowIOGraphActor>();
+                Peer->Graph=B.Graph;
+                Peer->SetTracing(true);
+                Peer->Start();
+                Control->EmitOutput("Enable",{});
+                Control->EmitOutput("Enable",{});
+                Control->EmitOutput("Disable",{});
+                Switch->GetOwner()->Destroy();
+                Switch=Scene.Spawn("Panel",{},B.Graph->Nodes[2].Port);
+                Press(0);
+                T->TestTrue(TEXT("No late binding while disabled"),Runner->GetWaiting().IsEmpty());
+                Peer->Stop();
+                Peer->Scope="Other";
+                Peer->Start();
+                Press(0);
+                Control->EmitOutput("Enable",{});
+                Press(10); Press(20);
+                T->TestTrue(TEXT("Local activation isolation"),Peer->GetWaiting().IsEmpty() && Runner->GetWaiting().Num()==2);
+                Peer->Stop();
+                auto* Save=IO->CaptureSave();
+                T->TestTrue(TEXT("Restore delayed local activations"),IO->RestoreSave(Save));
+                return false;
+            }
+            if (Phase==2)
+            {
+                Values.Sort();
+                T->TestTrue(TEXT("One transition per instance and original data"),Changes==2 && Starts==1 &&
+                    Runner->MissionState=="Secure" && Values==TArray<int32>{10,20});
+                Press(30);
+                T->TestEqual(TEXT("Restored listener bound once"),Runner->GetWaiting().Num(),1);
+                Control->EmitOutput("Disable",{});
+                auto* Save=IO->CaptureSave();
+                B.Graph->MissionStates={"Intro","Secure","Final"};
+                if (Save && Save->Graphs.Num()) Save->Graphs[0].Frames[0].MissionState="Removed";
+                T->TestTrue(TEXT("Deleted stage diagnostic"),IO->RestoreSave(Save) && Runner->LastError.Contains("Removed"));
+                Press(40);
+                T->TestEqual(TEXT("Disabled stays disabled"),Runner->GetWaiting().Num(),1);
+                Runner->Stop();
+                Runner->Start();
+                return false;
+            }
+            T->TestTrue(TEXT("Restart reinitializes and cancels pending calls"),Starts==2 && Values.Num()==2 && Runner->MissionState=="Intro");
+            return true;
+        }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOMissionTest,"FlowIO.Mission.Runtime",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOMissionTest::RunTest(const FString&)
+{
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOTests::FMissionRuntime(this));
+    return true;
+}
 #endif

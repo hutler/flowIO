@@ -4,6 +4,7 @@
 
 - [Плагин](Plugins/FlowIO/FlowIO.uplugin) находится в каталоге `Plugins/FlowIO`.
 - [FlowIOHost](FlowIOHost.uproject) — тестовый C++ проект со стартовой картой [Factory](Content/FlowIOExamples/Factory.umap). Начните с [инструкции на пять минут](docs/Factory.md).
+- [Одна миссия в одном графе](docs/Mission.md) — откройте карту `Mission_01` и граф `FG_Mission_01`. Локальные события с параметрами, этапы миссии, управляемые слушатели и отладка в PIE.
 - [Тесты](Plugins/FlowIO/Source/FlowIO/Private/Tests/FlowIORuntimeTests.cpp) создают игровые миры в памяти.
 - [План разработки](docs/FlowIO.md) описывает архитектуру и следующие этапы.
 

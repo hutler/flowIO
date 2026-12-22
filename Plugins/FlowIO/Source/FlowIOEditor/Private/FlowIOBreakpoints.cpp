@@ -17,7 +17,8 @@ namespace
     bool IsExecutable(const UObject* Object)
     {
         const auto* Node = Cast<UFlowIOEdNode>(Object);
-        return Node && Node->Rule.Op != EFlowIOOp::Compare && Node->Rule.Op != EFlowIOOp::Get &&
+        return Node && !Node->IsBlock() && Node->Rule.Op!=EFlowIOOp::IsMissionState &&
+            Node->Rule.Op!=EFlowIOOp::Reroute && Node->Rule.Op != EFlowIOOp::Compare && Node->Rule.Op != EFlowIOOp::Get &&
             Node->Rule.Op != EFlowIOOp::And;
     }
 }

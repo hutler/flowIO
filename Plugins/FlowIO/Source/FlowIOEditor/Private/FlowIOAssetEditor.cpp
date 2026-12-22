@@ -99,6 +99,7 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
         FFlowIORouteIndex::Changed.Broadcast(nullptr);
         if (Diagnostics) Diagnostics->ClearChildren();
         RefreshMatches();
+        RefreshPalette();
         Status = LOCTEXT("Modified", "Graph changed    ·    Validate to check connections");
         StatusColor = FSlateColor(FLinearColor(.75f,.8f,.86f));
     });
@@ -147,6 +148,14 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
         if (Graph == Canvas->Asset()) PostUndo(true);
     });
     FEditorDelegates::MapChange.AddSPLambda(this,[this](uint32){ Reindex(); });
+    Events.OnNodeDoubleClicked=FSingleNodeEvent::CreateSPLambda(this,[this](UEdGraphNode* Base)
+    {
+        if (auto* Node=Cast<UFlowIOEdNode>(Base))
+        {
+            if (Node->IsBlock()) ExpandBlock(Node->NodeGuid);
+            else if (Node->Rule.Reference.IsValid()) FocusNode(Node->Rule.Reference);
+        }
+    });
     Events.OnSelectionChanged = SGraphEditor::FOnSelectionChanged::CreateSP(this, &SFlowIOWorkspace::SelectionChanged);
     GraphView = SNew(SGraphEditor)
         .GraphToEdit(Canvas.Get()).GraphEvents(Events).AdditionalCommands(Commands)
@@ -178,6 +187,9 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
                     return FReply::Handled(); })]
                 +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3,0)
                 [MakeFindBar()]
+                +SHorizontalBox::Slot().AutoWidth().Padding(3,0)
+                [SNew(SComboButton).OnGetMenuContent(this,&SFlowIOWorkspace::NavigationMenu)
+                    .ButtonContent()[SNew(STextBlock).Text(INVTEXT("Bookmarks & Blocks"))]]
                 +SHorizontalBox::Slot().AutoWidth().Padding(3,0)
                 [SNew(SButton).Text(INVTEXT("Comment")).ToolTipText(INVTEXT("Create comment around selection (C)"))
                     .OnClicked_Lambda([this]{ CreateComment(); return FReply::Handled(); })]
@@ -227,13 +239,14 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
                 +SSplitter::Slot().Value(.60f)
                 [
                     SNew(SVerticalBox)
+                    +SVerticalBox::Slot().AutoHeight()[MissionMonitor()]
                     +SVerticalBox::Slot().AutoHeight()[Header(LOCTEXT("NodeDetails","Node Details"))]
                     +SVerticalBox::Slot().FillHeight(1)[NodeDetails.ToSharedRef()]
                 ]
                 +SSplitter::Slot().Value(.40f)
                 [
                     SNew(SVerticalBox)
-                    +SVerticalBox::Slot().AutoHeight()[Header(LOCTEXT("Variables","Graph Variables"))]
+                    +SVerticalBox::Slot().AutoHeight()[Header(LOCTEXT("Variables","Variables & Mission States"))]
                     +SVerticalBox::Slot().FillHeight(1)[Variables.ToSharedRef()]
                 ]
             ]
@@ -264,7 +277,9 @@ SFlowIOWorkspace::~SFlowIOWorkspace()
 
 void SFlowIOWorkspace::SelectionChanged(const FGraphPanelSelectionSet& Selected)
 {
-    NodeDetails->SetObject(Selected.Num() == 1 ? *Selected.CreateConstIterator() : nullptr);
+    UObject* Object=Selected.Num()==1 ? *Selected.CreateConstIterator() : nullptr;
+    if (const auto* Node=Cast<UFlowIOEdNode>(Object); Node && Node->IsBlock()) Object=nullptr;
+    NodeDetails->SetObject(Object);
     if (Selected.Num() == 1) NodeDetails->SetRootExpansionStates(true, true);
 }
 
@@ -281,7 +296,15 @@ void SFlowIOWorkspace::RemoveSelected()
         {
             if (auto* Node = Cast<UEdGraphNode>(Item))
             {
+                if (auto* Block=Cast<UFlowIOEdNode>(Node); Block && Block->IsBlock()) continue;
                 Node->Modify();
+                if (auto* Rule=Cast<UFlowIOEdNode>(Node); Rule && Rule->Rule.Op==EFlowIOOp::Reroute)
+                {
+                    auto* In=Rule->FindPinChecked(FName("In"));
+                    auto* Out=Rule->FindPinChecked(FName("Out"));
+                    if (In->LinkedTo.Num()==1)
+                        for (auto* Target:Out->LinkedTo) In->LinkedTo[0]->MakeLinkTo(Target);
+                }
                 Node->BreakAllNodeLinks();
                 Canvas->RemoveNode(Node);
             }

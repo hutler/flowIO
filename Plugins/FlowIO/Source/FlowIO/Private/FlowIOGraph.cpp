@@ -11,9 +11,31 @@ TArray<FFlowIOPin> FFlowIONode::Pins(const UFlowIOGraph& Asset) const
     auto Exec = [&](FName Name, bool Input = false) { Result.Add({Name, Input, true}); };
     auto Data = [&](FName Name, bool Input, EFlowIOType Type) { Result.Add({Name, Input, false, Type}); };
     using E = EFlowIOOp;
-    if (!IsEvent() && Op != E::Entry && Op != E::Get && Op != E::And && Op != E::Compare) Exec("In", true);
+    if (!IsEvent() && !LocalRoot() && Op != E::IsMissionState && !(Op==E::Reroute && !bExecWire) && Op != E::Entry && Op != E::Get && Op != E::And && Op != E::Compare) Exec("In", true);
     switch (Op)
     {
+    case E::Reroute:
+        if (bExecWire) Exec("Out");
+        else { Data("In",true,WireType); Data("Out",false,WireType); }
+        break;
+    case E::IsMissionState: Data("Result",false,EFlowIOType::Bool); break;
+    case E::OnStateChanged:
+        Exec("Out"); Data("Previous",false,EFlowIOType::Name); Data("Current",false,EFlowIOType::Name);
+        break;
+    case E::OnGraphStart:
+    case E::EnableListener:
+    case E::DisableListener:
+    case E::SetMissionState: Exec("Out"); break;
+    case E::CallEvent:
+        Exec("Out");
+        if (const auto* Def=Asset.FindNode(Reference); Def && Def->Op==E::CustomEvent)
+        {
+            TArray<FName> Keys;
+            Def->Port.Fields.GetKeys(Keys);
+            Keys.Sort(FNameLexicalLess());
+            for (auto Key:Keys) Data(Key,true,Def->Port.Fields[Key]);
+        }
+        break;
     case E::CallSubgraph:
         Exec("Out"); Exec("Timeout");
         if (Subgraph)
@@ -29,6 +51,7 @@ TArray<FFlowIOPin> FFlowIONode::Pins(const UFlowIOGraph& Asset) const
             }
         }
         break;
+    case E::CustomEvent:
     case E::Entry:
     case E::Return:
     case E::OnOutput:
@@ -40,7 +63,7 @@ TArray<FFlowIOPin> FFlowIONode::Pins(const UFlowIOGraph& Asset) const
         TArray<FName> Names;
         Port.Fields.GetKeys(Names);
         Names.Sort(FNameLexicalLess());
-        for (const FName Key : Names) Data(Key, !IsEvent() && Op != E::Entry, Port.Fields[Key]);
+        for (const FName Key : Names) Data(Key, !IsEvent() && !LocalRoot() && Op != E::Entry, Port.Fields[Key]);
         break;
     }
     case E::Sequence:
@@ -114,6 +137,15 @@ void UFlowIOGraph::PostDuplicate(EDuplicateMode::Type Mode)
         Replace(Node.Id);
         if (auto* Key = Remap.Find(Node.Variable)) Node.Variable = *Key;
     }
+    for (auto& Node : Nodes)
+        if (auto* Key=Remap.Find(Node.Reference)) Node.Reference=*Key;
+#if WITH_EDITORONLY_DATA
+    for (auto& Block:Blocks)
+    {
+        Block.Id=FGuid::NewGuid();
+        for (auto& Id:Block.Members) if (auto* Key=Remap.Find(Id)) Id=*Key;
+    }
+#endif
     for (auto& Edge : Links)
     {
         if (auto* Key = Remap.Find(Edge.From)) Edge.From = *Key;
@@ -167,6 +199,12 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
         VariableIds.Add(Var.Id);
     }
 
+    TSet<FName> Stages,LocalNames;
+    for (FName Stage : MissionStates)
+    {
+        if (bCheckSettings && (Stage.IsNone() || Stages.Contains(Stage))) return Fail({},TEXT("Mission states need unique names"));
+        Stages.Add(Stage);
+    }
     TMap<FGuid, int32> Index;
     TArray<TArray<FFlowIOPin>> Pins;
     for (int32 I = 0; I < Nodes.Num(); ++I)
@@ -175,6 +213,22 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
         if (!N.Id.IsValid() || Index.Contains(N.Id)) return Fail(N.Id, TEXT("Invalid or duplicate node ID"));
         Index.Add(N.Id, I);
         if (N.IsEvent()) Plan.Events.Add(I);
+        if (N.Op==E::OnGraphStart)
+        {
+            if (Plan.StartNode!=INDEX_NONE) return Fail(N.Id,TEXT("Only one On Graph Start is allowed"));
+            Plan.StartNode=I;
+        }
+        if (N.Op==E::OnStateChanged) Plan.StateEvents.Add(I);
+        if (bCheckSettings && N.Op==E::CustomEvent)
+        {
+            if (N.Port.Id.IsNone() || LocalNames.Contains(N.Port.Id))
+                return Fail(N.Id,TEXT("Custom Event needs a unique name"));
+            if (N.Port.Fields.Contains("In") || N.Port.Fields.Contains("Out"))
+                return Fail(N.Id,TEXT("In and Out are reserved event pins"));
+            LocalNames.Add(N.Port.Id);
+        }
+        if (bCheckSettings && (N.Op==E::SetMissionState || N.Op==E::IsMissionState) && !Stages.Contains(N.Stage))
+            return Fail(N.Id,TEXT("Choose a stage listed in Mission States"));
         if (N.Op == E::Entry || N.Op == E::Return)
         {
             auto& Slot = N.Op == E::Entry ? Plan.Entry : Plan.Return;
@@ -262,6 +316,24 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
         }
     }
 
+    if (Plan.Entry!=INDEX_NONE && Plan.StartNode!=INDEX_NONE)
+        return Fail(Nodes[Plan.StartNode].Id,TEXT("On Graph Start is for root graphs only"));
+    auto Calls=Exec;
+    for (int32 I=0;I<Nodes.Num();++I)
+    {
+        const auto& N=Nodes[I];
+        if (N.Op!=E::CallEvent && N.Op!=E::EnableListener && N.Op!=E::DisableListener) continue;
+        const int32* Ref=Index.Find(N.Reference);
+        const bool Local=N.Op==E::CallEvent;
+        if (!Ref || Nodes[*Ref].Op!=(Local?E::CustomEvent:E::Listener))
+        {
+            if (bCheckSettings) return Fail(N.Id,Local ? TEXT("Missing Custom Event") : TEXT("Missing Listener"));
+            continue;
+        }
+        Plan.References.Add(I,*Ref);
+        if (Local) Calls[I].Add(*Ref);
+    }
+
     // Topological checks ignore positive waits only for execution, never for data.
     auto CheckOrder = [&](const TArray<TArray<int32>>& Edges, bool bData)
     {
@@ -287,12 +359,13 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
             if (Degree[I]) return Fail(Nodes[I].Id, bData ? TEXT("Cyclic data dependency") : TEXT("Execution loop needs a positive Delay"));
         return true;
     };
-    if (!CheckOrder(Data, true) || !CheckOrder(Exec, false)) return false;
+    if (!CheckOrder(Data, true) || !CheckOrder(Calls, false)) return false;
 
     if (bCheckSettings && (Plan.Entry == INDEX_NONE) != (Plan.Return == INDEX_NONE))
         return Fail({}, TEXT("Entry and Return must be paired"));
     // Every reachable consumer must read only its own event, including via pure nodes.
     auto Roots = Plan.Events;
+    for (int32 I=0;I<Nodes.Num();++I) if (Nodes[I].LocalRoot()) Roots.Add(I);
     if (Plan.Entry != INDEX_NONE) Roots.Add(Plan.Entry);
     for (int32 Root : Roots)
     {
@@ -303,7 +376,7 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
             const int32 I = Pending.Pop();
             if (Visited.Contains(I)) continue;
             Visited.Add(I);
-            if ((Nodes[I].IsEvent() || Nodes[I].Op == E::Entry) && I != Root) return Fail(Nodes[Root].Id, TEXT("Data belongs to another event"));
+            if ((Nodes[I].IsEvent() || Nodes[I].LocalRoot() || Nodes[I].Op == E::Entry) && I != Root) return Fail(Nodes[Root].Id, TEXT("Data belongs to another event"));
             Pending.Append(Exec[I]);
             for (int32 Producer : Data[I])
                 if (Nodes[Producer].Op != E::CallSubgraph) Pending.Add(Producer);
@@ -328,6 +401,24 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
             else if (auto* Timeout=Plan.Next.Find(FSocket(I,"Timeout"))) Pending.Add(Timeout->Key);
         }
     }
+    // Reroutes are visual only. Keep the original producer and consumer in the execution plan.
+    auto Flatten=[&](auto& Table,FName Pin)
+    {
+        for (auto It=Table.CreateIterator();It;++It)
+        {
+            auto Target=It.Value();
+            while (Nodes[Target.Key].Op==E::Reroute)
+            {
+                const auto* Next=Table.Find(FSocket(Target.Key,Pin));
+                if (!Next) break;
+                Target=*Next;
+            }
+            if (Nodes[Target.Key].Op==E::Reroute) It.RemoveCurrent();
+            else It.Value()=Target;
+        }
+    };
+    Flatten(Plan.Next,"Out");
+    Flatten(Plan.Sources,"In");
     Visiting.Remove(this);
     Checked.Add(this);
     return true;
