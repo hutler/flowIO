@@ -95,25 +95,32 @@ namespace MissionEditor
                 if (Render)
                 {
                     UI=SNew(SFlowIOWorkspace,Runner->Graph.Get());
-                    Window=SNew(SWindow).ClientSize(FVector2f(2048,1272)).AdjustInitialSizeAndPositionForDPIScale(false)
+                    Window=SNew(SWindow).ClientSize(FVector2f(3200,1180)).AdjustInitialSizeAndPositionForDPIScale(false)
                         .AutoCenter(EAutoCenter::None).SaneWindowPlacement(false).CreateTitleBar(false)
                         .UseOSWindowBorder(false).SizingRule(ESizingRule::FixedSize)[UI.ToSharedRef()];
                     FSlateApplication::Get().AddWindow(Window.ToSharedRef());
                     UI->SelectTrace(Runner);
-                    UI->GraphView->SetNodeSelection(UI->Canvas->Nodes[14],true);
-                    UI->GraphView->ZoomToFit(false);
+                    UI->GraphView->SetNodeSelection(UI->Canvas->Nodes[1],true);
+                    UI->GraphView->SetViewLocation(FVector2f(-155,-80),1.f);
                 }
                 else Runner->SetTracing(true);
                 Count(0);
                 Zone->EmitOutput("Entered",{});
                 T->TestTrue(TEXT("Squad is initially disabled and early exit denied"),*Opens==0 && Runner->MissionState=="Infiltration");
-                Button->EmitOutput("OnPressed",{});
+                Button->EmitOutput("OnInteracted",{},Runner);
                 Count(1);
                 T->TestTrue(TEXT("One survivor"),*Opens==0 && Runner->MissionState=="Secure");
                 Next=W->GetTimeSeconds()+.9;
             }
             else if (Phase==1)
             {
+                if (UI)
+                {
+                    Capture(UI,TEXT("MissionChain_Start"));
+                    UI->GraphView->ClearSelectionSet();
+                    UI->GraphView->SetNodeSelection(UI->Canvas->Nodes[13],true);
+                    UI->GraphView->SetViewLocation(FVector2f(2050,20),1.f);
+                }
                 Count(0);Count(0);
                 FFlowIOValue V;
                 T->TestTrue(TEXT("Event sets variable and opens once"),*Opens==1 && Runner->ReadVariable("FactoryCleared",V) && V.BoolValue);
@@ -123,7 +130,7 @@ namespace MissionEditor
             }
             else if (Phase==2)
             {
-                if (UI) Capture(UI,TEXT("M65_Trace"));
+                if (UI) Capture(UI,TEXT("MissionChain_Trace"));
                 TArray<uint8> Bytes;
                 if (!UGameplayStatics::SaveGameToMemory(IO->CaptureSave(),Bytes) ||
                     !IO->RestoreSave(Cast<UFlowIOSaveGame>(UGameplayStatics::LoadGameFromMemory(Bytes))))
@@ -131,11 +138,20 @@ namespace MissionEditor
                 T->TestTrue(TEXT("Restored pending mission"),Runner->GetWaiting().Num()==1 && Runner->MissionState=="Secure");
                 Next=W->GetTimeSeconds()+1.75;
             }
-            else
+            else if (Phase==3)
             {
                 Count(0);
-                Button->EmitOutput("OnPressed",{});
+                Button->EmitOutput("OnInteracted",{},Runner);
                 T->TestTrue(TEXT("Resumed timer and no replay"),*Opens==1 && Runner->MissionState=="Extraction" && Runner->GetWaiting().IsEmpty());
+                Zone->EmitOutput("Exited",{});
+                FFlowIOValue Signal;
+                T->TestTrue(TEXT("Exit uses its own pin and carries event name"),
+                    Runner->MissionState=="Extraction" && Runner->ReadVariable("LastZoneEvent",Signal) && Signal.NameValue=="Exited");
+                Next=W->GetTimeSeconds()+.15;
+            }
+            else
+            {
+                if (UI) Capture(UI,TEXT("MissionChain_Trigger"));
                 Zone->EmitOutput("Entered",{});
                 T->TestTrue(TEXT("Extraction completes mission"),Runner->MissionState=="Complete");
                 return Finish();
@@ -163,53 +179,69 @@ bool FFlowIOMissionEdit::RunTest(const FString&)
 {
     if (!FParse::Param(FCommandLine::Get(),TEXT("FlowIOCheckUndo"))) return true;
     const auto* Example=MissionEditor::Load();
-    if (!Example || Example->Nodes.Num()!=22) return false;
+    if (!Example || Example->Nodes.Num()!=20) return false;
     const FString Root=TEXT("/Temp/FlowIOMission_")+FGuid::NewGuid().ToString();
     auto* Package=CreatePackage(*Root);
     auto* G=DuplicateObject<UFlowIOGraph>(Example,Package,"MissionTest");
     G->SetFlags(RF_Transactional|RF_Public|RF_Standalone);
+    // Keep rename and typed wire coverage independent of the playable example.
+    const int32 Caller=G->Nodes.AddDefaulted();
+    const int32 DeclarationIndex=G->Nodes.AddDefaulted();
+    const int32 SetIndex=G->Nodes.AddDefaulted();
+    G->Nodes[Caller].Op=EFlowIOOp::CallEvent;
+    G->Nodes[Caller].Reference=G->Nodes[DeclarationIndex].Id;
+    auto& Decl=G->Nodes[DeclarationIndex];
+    Decl.Op=EFlowIOOp::CustomEvent;
+    Decl.Port.Id="AreaClear";
+    Decl.Port.Fields.Add("Cleared",EFlowIOType::Bool);
+    auto& Setter=G->Nodes[SetIndex];
+    Setter.Op=EFlowIOOp::Set;
+    Setter.Variable=G->Variables[0].Id;
+    G->Links.Add({Decl.Id,"Out",Setter.Id,"In"});
+    G->Links.Add({Decl.Id,"Cleared",Setter.Id,"Value"});
+    const int32 NodeCount=G->Nodes.Num(), LinkCount=G->Links.Num();
     auto UI=SNew(SFlowIOWorkspace,G);
     auto* C=UI->Canvas.Get();
     FFlowIOPlan Plan;
     TestTrue(TEXT("Remapped calls and listeners"),G->Compile(Plan));
-    const auto Event=G->Nodes[11].Id;
+    const auto Event=G->Nodes[DeclarationIndex].Id;
     {
         FScopedTransaction Tx(INVTEXT("Rename event"));
-        auto* Def=CastChecked<UFlowIOEdNode>(C->Nodes[11]);
+        auto* Def=CastChecked<UFlowIOEdNode>(C->Nodes[DeclarationIndex]);
         Def->Modify();
         Def->Rule.Port.Id="AllClear";
         C->RefreshPins();
     }
     UI->FindInGraph(TEXT("AllClear"));
-    TestTrue(TEXT("Find caller and declaration"),UI->Matches.Num()==2 && G->Nodes[10].Reference==Event);
+    TestTrue(TEXT("Find caller and declaration"),UI->Matches.Num()==2 && G->Nodes[Caller].Reference==Event);
     GEditor->UndoTransaction();
-    TestTrue(TEXT("Undo rename"),G->Nodes[11].Port.Id=="AreaClear");
+    TestTrue(TEXT("Undo rename"),G->Nodes[DeclarationIndex].Port.Id=="AreaClear");
     GEditor->RedoTransaction();
-    TestEqual(TEXT("Redo rename"),G->Nodes[11].Port.Id,FName("AllClear"));
+    TestEqual(TEXT("Redo rename"),G->Nodes[DeclarationIndex].Port.Id,FName("AllClear"));
     if (!G->Compile(Plan)) AddError(TEXT("Compile after redo: ")+Plan.Error);
-    auto* Renamed=CastChecked<UFlowIOEdNode>(C->Nodes[11]);
+    auto* Renamed=CastChecked<UFlowIOEdNode>(C->Nodes[DeclarationIndex]);
     Renamed->Rule.Port.Fields["Cleared"]=EFlowIOType::Integer;
     C->RefreshPins();
     TestTrue(TEXT("Incompatible event wire remains visible and fails validation"),
-        G->Links.Num()==19 && !G->Compile(Plan) && Plan.Error.Contains(TEXT("incompatible")));
+        G->Links.Num()==LinkCount && !G->Compile(Plan) && Plan.Error.Contains(TEXT("incompatible")));
     Renamed->Rule.Port.Fields["Cleared"]=EFlowIOType::Bool;
     C->RefreshPins();
-    TestTrue(TEXT("Restoring event type restores wiring"),G->Compile(Plan) && G->Links.Num()==19);
+    TestTrue(TEXT("Restoring event type restores wiring"),G->Compile(Plan) && G->Links.Num()==LinkCount);
     auto Reroute=[&](FName Out,FName In)
     {
-        auto* A=C->Nodes[11]->FindPinChecked(Out);
-        auto* B=C->Nodes[12]->FindPinChecked(In);
+        auto* A=C->Nodes[DeclarationIndex]->FindPinChecked(Out);
+        auto* B=C->Nodes[SetIndex]->FindPinChecked(In);
         C->GetSchema()->OnPinConnectionDoubleCicked(A,B,FVector2f(278,820));
     };
     Reroute("Out","In");Reroute("Cleared","Value");
-    TestTrue(TEXT("Exec and typed wires"),G->Nodes.Num()==24 && G->Compile(Plan) &&
-        Plan.Next.FindRef({11,"Out"}).Key==12 && Plan.Sources.FindRef({12,"Value"}).Key==11);
+    TestTrue(TEXT("Exec and typed wires"),G->Nodes.Num()==NodeCount+2 && G->Compile(Plan) &&
+        Plan.Next.FindRef({DeclarationIndex,"Out"}).Key==SetIndex && Plan.Sources.FindRef({SetIndex,"Value"}).Key==DeclarationIndex);
     UI->GraphView->ClearSelectionSet();
     for (UEdGraphNode* Item : C->AllNodes())
         if (auto* N=Cast<UFlowIOEdNode>(Item); N && N->Rule.Op==EFlowIOOp::Reroute)
             UI->GraphView->SetNodeSelection(N,true);
     UI->RemoveSelected();
-    TestTrue(TEXT("Reconnected both wires"),G->Nodes.Num()==22 && G->Links.Num()==19 && G->Compile(Plan));
+    TestTrue(TEXT("Reconnected both wires"),G->Nodes.Num()==NodeCount && G->Links.Num()==LinkCount && G->Compile(Plan));
     UI->AddBookmark(TEXT("Focus"));
     const int32 Index=G->Bookmarks.Num()-1;
     UI->EditBookmark(Index,TEXT("Landing"));
@@ -223,8 +255,8 @@ bool FFlowIOMissionEdit::RunTest(const FString&)
     for (int I:{7,8,9}) UI->GraphView->SetNodeSelection(C->Nodes[I],true);
     UI->CollapseSelection(TEXT("Squad checks"));
     C->Store();
-    if (!TestTrue(TEXT("Collapsed graph still executable"),C->Hidden.Num()==3 && G->Nodes.Num()==22 &&
-        G->Links.Num()==19 && G->Blocks.Num()==1 && G->Compile(Plan))) return false;
+    if (!TestTrue(TEXT("Collapsed graph still executable"),C->Hidden.Num()==3 && G->Nodes.Num()==NodeCount &&
+        G->Links.Num()==LinkCount && G->Blocks.Num()==1 && G->Compile(Plan))) return false;
     GEditor->UndoTransaction();
     TestTrue(TEXT("Undo collapse"),G->Blocks.IsEmpty());
     GEditor->RedoTransaction();
@@ -241,11 +273,11 @@ bool FFlowIOMissionEdit::RunTest(const FString&)
     auto* Copy=Loaded?FindObject<UFlowIOGraph>(Loaded,TEXT("MissionTest")):nullptr;
     TestTrue(TEXT("Reload layout and event schema"),Copy && Copy->Bookmarks.Num()==G->Bookmarks.Num() &&
         Copy->Bookmarks.Last().Origin==G->Bookmarks.Last().Origin && Copy->Bookmarks.Last().Zoom==G->Bookmarks.Last().Zoom &&
-        Copy->Blocks.Num()==1 && Copy->Nodes[11].Port.Id=="AllClear" && Copy->Nodes[10].Reference==Event && Copy->Nodes[11].Port.Fields.Contains("Cleared") &&
+        Copy->Blocks.Num()==1 && Copy->Nodes[DeclarationIndex].Port.Id=="AllClear" && Copy->Nodes[Caller].Reference==Event && Copy->Nodes[DeclarationIndex].Port.Fields.Contains("Cleared") &&
         Copy->Nodes[8].Position==Before.Position && Copy->Compile(Plan));
     TestTrue(TEXT("Reload typed reroute at its saved position"),Copy && Copy->Nodes.Last().Id==Knot.Id &&
         Copy->Nodes.Last().Op==EFlowIOOp::Reroute && !Copy->Nodes.Last().bExecWire &&
-        Copy->Nodes.Last().Position==Knot.Position && Plan.Sources.FindRef({12,"Value"}).Key==11);
+        Copy->Nodes.Last().Position==Knot.Position && Plan.Sources.FindRef({SetIndex,"Value"}).Key==DeclarationIndex);
     if (Loaded) ResetLoaders(Loaded);
     IFileManager::Get().Delete(*File);
     UI->FindInGraph(TEXT("Branch"));

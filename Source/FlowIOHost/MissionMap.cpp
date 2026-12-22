@@ -20,9 +20,18 @@ namespace MissionMap
         auto& V=Graph->Variables.AddDefaulted_GetRef();
         V.Name="FactoryCleared";
         V.bSaveGame=true;
-        Graph->Bookmarks.Add({TEXT("01    Infiltration"),FVector2f(-30,-30),.75f});
-        Graph->Bookmarks.Add({TEXT("02    Secure"),FVector2f(-30,240),.75f});
-        Graph->Bookmarks.Add({TEXT("03    Extraction"),FVector2f(-30,620),.75f});
+        const auto Cleared=V.Id;
+        auto& ZoneEvent=Graph->Variables.AddDefaulted_GetRef();
+        ZoneEvent.Name="LastZoneEvent";
+        ZoneEvent.Initial.Type=EFlowIOType::Name;
+        const auto ZoneEventId=ZoneEvent.Id;
+        auto& Time=Graph->Variables.AddDefaulted_GetRef();
+        Time.Name="EvacDelay";
+        Time.Initial.Type=EFlowIOType::Float;
+        Time.Initial.FloatValue=2.f;
+        Graph->Bookmarks.Add({TEXT("01    Interaction"),FVector2f(-40,-20),.85f});
+        Graph->Bookmarks.Add({TEXT("02    Squad"),FVector2f(720,-20),.85f});
+        Graph->Bookmarks.Add({TEXT("03    Evacuation"),FVector2f(2050,-20),.85f});
         Graph->Nodes.Reserve(32);
         auto Add=[&](E Op,int X,int Y,FName Target=NAME_None,FName Port=NAME_None)->FFlowIONode&
         {
@@ -37,57 +46,50 @@ namespace MissionMap
         {
             Graph->Links.Add({Graph->Nodes[From].Id,Out,Graph->Nodes[To].Id,In});
         };
-        auto Section=[&](const TCHAR* Name,int X,int Y,int Width,int Height,FLinearColor Color)
-        {
-            auto& C=Graph->Comments.AddDefaulted_GetRef();
-            C.Id=FGuid::NewGuid();
-            C.Text=Name;
-            C.Position={X,Y}; C.Size={Width,Height};
-            C.Color=Color;
-            C.FontSize=22;
-        };
-        Section(TEXT("01    /    INFILTRATION      ·      Arm the squad listener"),0,0,1520,254,{.025f,.24f,.27f});
-        Add(E::OnGraphStart,32,88);
-        Add(E::SetMissionState,240,88).Stage="Infiltration";
-        Add(E::Listener,560,88,"MainButton","OnPressed");
-        Add(E::DoOnce,776,88);
-        Add(E::SetMissionState,950,88).Stage="Secure";
-        auto& Arm=Add(E::EnableListener,1215,88);
-        Wire(0,1); Wire(2,3); Wire(3,4); Wire(4,5);
+        // The middle row is a continuous execution path. Pass outputs run above it.
+        Add(E::OnGraphStart,0,350);                                                // 0
+        auto& Panel=Add(E::Listener,210,310,"MainButton","OnInteracted");
+        Panel.bStartByPin=true;
+        Panel.PassOutputs=2;
+        Panel.ListenerClass=UInteractiveObjectListener::StaticClass();
+        Add(E::SetMissionState,570,0).Stage="Infiltration";
+        Add(E::Set,570,140).Variable=Cleared;
+        Add(E::DoOnce,570,360);
+        Wire(0,1,"Out","Start");
+        Wire(1,2,"Pass 1"); Wire(1,3,"Pass 2"); Wire(1,4);
 
-        Section(TEXT("02    /    SECURE      ·      Wait for zero survivors"),0,284,1520,354,{.32f,.145f,.055f});
-        auto& Squad=Add(E::Listener,32,372,"Alpha","OnMemberCountChanged");
+        auto& Squad=Add(E::Listener,835,360,"Alpha","OnMemberCountChanged");      // 5
         Squad.ListenerClass=USquadListener::StaticClass();
-        Squad.bInitiallyEnabled=false;
+        Squad.bStartByPin=true;
         Squad.Port.Fields.Add("CurrentCount",EFlowIOType::Integer);
         Squad.Port.Fields.Add("PreviousCount",EFlowIOType::Integer);
-        Arm.Reference=Squad.Id;
-        Add(E::Compare,380,466).Comparison=EFlowIOCompare::Equal;
-        Add(E::Branch,624,372);
-        auto& Disarm=Add(E::DisableListener,848,372);
-        Disarm.Reference=Squad.Id;
-        auto& Send=Add(E::CallEvent,1216,372);
-        Send.Defaults.Add("Cleared").BoolValue=true;
-        Wire(6,7,"CurrentCount","A");Wire(6,8);Wire(7,8,"Result","Condition");
-        Wire(8,9,"True");Wire(9,10);
+        Add(E::SetMissionState,1240,140).Stage="Secure";
+        Add(E::Compare,1240,540).Comparison=EFlowIOCompare::Equal;
+        Add(E::Branch,1510,384);
+        Add(E::DisableListener,1735,384).Reference=Squad.Id;
+        Wire(4,5,"Out","Start"); Wire(5,6,"Pass 1");
+        Wire(5,7,"CurrentCount","A");Wire(5,8);Wire(7,8,"Result","Condition");
+        Wire(8,9,"True");
 
-        Section(TEXT("03    /    EXTRACTION      ·      Open hangar and confirm evacuation"),0,666,1520,590,{.16f,.115f,.31f});
-        auto& Def=Add(E::CustomEvent,32,750,NAME_None,"AreaClear");
-        Send.Reference=Def.Id;
-        Def.Port.Fields.Add("Cleared",EFlowIOType::Bool);
-        Add(E::Set,352,750).Variable=V.Id;
-        Add(E::CallInput,624,750,"FactoryDoors","Open");
-        Add(E::Timer,892,750).Seconds=2;
-        Add(E::SetMissionState,1160,750).Stage="Extraction";
-        Wire(11,12);Wire(11,12,"Cleared","Value");Wire(12,13);Wire(13,14);Wire(14,15);
-        Add(E::OnOutput,32,952,"EvacZone","Entered");
-        Add(E::Get,288,1030).Variable=V.Id;
-        Add(E::IsMissionState,288,1150).Stage="Extraction";
-        Add(E::And,624,1060);
-        Add(E::Branch,892,952);
-        Add(E::SetMissionState,1160,952).Stage="Complete";
-        Wire(16,20); Wire(17,19,"Value","A");Wire(18,19,"Result","B");
-        Wire(19,20,"Result","Condition");Wire(20,21,"True");
+        auto& Mark=Add(E::Set,2065,384);                                          // 10
+        Mark.Variable=Cleared;
+        Mark.Defaults.Add("Value").BoolValue=true;
+        Add(E::CallInput,2300,384,"FactoryDoors","Open");
+        Add(E::Timer,2550,384).Seconds=10; // Connected EvacDelay overrides this fallback.
+        auto& Zone=Add(E::Listener,2840,384,"EvacZone","Entered");
+        Zone.bStartByPin=true;
+        Zone.ListenerClass=UMissionTriggerListener::StaticClass();
+        Zone.AdditionalEvents.AddDefaulted_GetRef().Id="Exited";
+        Add(E::Get,3175,525).Variable=Cleared;                                     // 14
+        Add(E::Branch,3425,410);
+        Add(E::SetMissionState,3655,410).Stage="Complete";
+        Add(E::SetMissionState,3200,140).Stage="Extraction";
+        Add(E::Set,3210,700).Variable=ZoneEventId;
+        Add(E::Get,2275,595).Variable=Time.Id;                                     // 19
+        Wire(9,10); Wire(10,11); Wire(11,12); Wire(19,12,"Value","Seconds");
+        Wire(12,13,"Out","Start"); Wire(13,17,"Pass 1");
+        Wire(13,15); Wire(14,15,"Value","Condition"); Wire(15,16,"True");
+        Wire(13,18,"Event Exited"); Wire(13,18,"Event Name","Value");
     }
 }
 

@@ -36,14 +36,28 @@ namespace
             const FSocket* Source = Plan.Sources.Find(FSocket(Index, Pin));
             if (!Source)
             {
-                auto V = Asset.Nodes[Index].Defaults.FindRef(Pin);
+                const auto& Node=Asset.Nodes[Index];
+                auto V = Node.Defaults.FindRef(Pin);
+                if ((Node.Op==E::Delay || Node.Op==E::Timer) && Pin=="Seconds") V.FloatValue=Node.Seconds;
+                if (Node.Op==E::Counter && Pin=="Threshold") V.IntValue=Node.Threshold;
                 V.Type = Type;
                 return V;
             }
             if (const auto* Value = Cache.Find(*Source)) return *Value;
             const auto& N = Asset.Nodes[Source->Key];
             FFlowIOValue V;
-            if (N.IsEvent() || N.LocalRoot() || N.Op == E::Entry) V = Event.Data.Fields.FindRef(Source->Value);
+            if (N.PinListener())
+            {
+                if (Source->Value=="Source Name" || Source->Value=="Event Name")
+                {
+                    V.Type=EFlowIOType::Name;
+                    V.NameValue=Source->Value=="Source Name" ? Event.SourceName : Event.Output;
+                }
+                else
+                    for (const auto& Pair:Event.Data.Fields)
+                        if (N.FieldPin(Event.Output,Pair.Key)==Source->Value) { V=Pair.Value; break; }
+            }
+            else if (N.IsEvent() || N.LocalRoot() || N.Op == E::Entry) V = Event.Data.Fields.FindRef(Source->Value);
             else if (N.Op == E::CallSubgraph)
             {
                 if (auto* Payload = Results ? Results->Find(N.Id) : nullptr)
@@ -146,6 +160,12 @@ bool AFlowIOGraphActor::Start()
         LastError = TEXT("Missing FlowIO graph or world subsystem");
         return false;
     }
+    // Non-replicated level actors may report authority even on a network client.
+    if (bAuthorityOnly && GetWorld()->GetNetMode()==NM_Client)
+    {
+        LastError=TEXT("Server-only graph on a client");
+        return false;
+    }
     ActiveScope = GetScope();
     if (ActiveScope == "LevelInstance")
     {
@@ -204,7 +224,7 @@ bool AFlowIOGraphActor::Start()
     for (int32 I : Plan.Events)
     {
         const auto& Node = Active->Nodes[I];
-        if (Node.Op==E::Listener && !Node.bInitiallyEnabled) { DisabledListeners.Add(Node.Id); continue; }
+        if (Node.Op==E::Listener && (Node.PinListener() || !Node.bInitiallyEnabled)) { DisabledListeners.Add(Node.Id); continue; }
         if (Node.Op == E::OnOutput) Attach(I, nullptr);
         else for (const auto& Weak : WorldIO->FindTargets(Node.TargetName, AddressScope(Node)))
             if (Weak.IsValid()) Attach(I, Weak.Get());
@@ -282,15 +302,20 @@ void AFlowIOGraphActor::Attach(int32 I, UFlowIOComponent* Component)
 {
     const auto& Node = Active->Nodes[I];
     if (DisabledListeners.Contains(Node.Id)) return;
-    if (Component && !Component->FindOutput(Node.Port.Id)) return;
-    UClass* Class = Component ? Node.ListenerClass.Get() : UFlowIOListener::StaticClass();
-    UFlowIOListener* L = NewObject<UFlowIOListener>(this, Class);
-    L->EventReceived.AddUObject(this, &ThisClass::OnEvent, I);
-    if (Component ? L->Listen(Component, Node.Port.Id) : L->ListenInScope(this, AddressScope(Node), Node.TargetName, Node.Port.Id))
+    auto Subscribe=[&](const FFlowIOPort& Port)
     {
-        Listeners.Add(L);
-        if (Component) Bindings.Add({I, Component, L});
-    }
+        if (Component && !Component->FindOutput(Port.Id)) return;
+        UClass* Class = Component ? Node.ListenerClass.Get() : UFlowIOListener::StaticClass();
+        auto* L=NewObject<UFlowIOListener>(this,Class);
+        L->EventReceived.AddUObject(this,&ThisClass::OnEvent,I);
+        if (Component ? L->Listen(Component,Port.Id) : L->ListenInScope(this,AddressScope(Node),Node.TargetName,Port.Id))
+        {
+            Listeners.Add(L);
+            if (Component) Bindings.Add({I,Component,L});
+        }
+    };
+    Subscribe(Node.Port);
+    if (Node.PinListener()) for (const auto& Port:Node.AdditionalEvents) Subscribe(Port);
 }
 
 void AFlowIOGraphActor::Stop()
@@ -320,6 +345,7 @@ void AFlowIOGraphActor::Stop()
     State.Reset();
     Restartable.Reset();
     Waiting.Reset();
+    Trace.Empty();
     Queue.Reset();
     Variables.Reset();
     Active = nullptr;
@@ -331,9 +357,10 @@ void AFlowIOGraphActor::OnEvent(const FFlowIOEvent& Event, int32 Index)
     if (!Active || !Active->Nodes.IsValidIndex(Index)) return;
     const auto& Node = Active->Nodes[Index];
     if (DisabledListeners.Contains(Node.Id)) return;
-    if (!Node.Port.Accepts(Event.Data))
+    const auto* Contract=Node.EventPort(Event.Output);
+    if (!Contract || !Contract->Accepts(Event.Data))
     {
-        LastError = FString::Printf(TEXT("Incompatible event data at %s.%s"), *Node.TargetName.ToString(), *Node.Port.Id.ToString());
+        LastError = FString::Printf(TEXT("Incompatible event data at %s.%s"), *Node.TargetName.ToString(), *Event.Output.ToString());
         return;
     }
     auto Snapshot = MakeShared<FFlowIOEvent>(Event);
@@ -362,7 +389,10 @@ void AFlowIOGraphActor::Record(const FStep& Step, const FString& Info)
     const auto& N = Active->Nodes[Step.Index];
     if (Trace.Num() >= 128) Trace.RemoveAt(0, 1, EAllowShrinking::No);
     FString Action = StaticEnum<EFlowIOOp>()->GetNameStringByValue(static_cast<int64>(N.Op));
-    if (N.IsEvent() || N.Op == EFlowIOOp::CallInput)
+    if (N.PinListener())
+        Action+=TEXT("   ")+N.TargetName.ToString()+TEXT(".")+
+            ((Step.Input=="Start" || Step.Input=="Stop") ? Step.Input.ToString() : Step.Event->Output.ToString());
+    else if (N.IsEvent() || N.Op == EFlowIOOp::CallInput)
         Action += TEXT("   ") + N.TargetName.ToString() + TEXT(".") + N.Port.Id.ToString();
     if (N.Op==E::CustomEvent) Action+=TEXT("   ")+N.Port.Id.ToString();
     Trace.Add({++TraceSerial, GetWorld()->GetTimeSeconds(), Step.Event->ChainId, N.Id,
@@ -492,6 +522,15 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
     case E::CustomEvent:
     case E::OnOutput:
     case E::Listener:
+        if (Node.PinListener() && (Step.Input=="Start" || Step.Input=="Stop"))
+        {
+            const bool StartListening=Step.Input=="Start";
+            SetListenerEnabled(I,StartListening);
+            if (bTracing) Record(Step,StartListening ? TEXT("Listening") : TEXT("Stopped"));
+            if (StartListening)
+                for (int32 B=0;B<Node.PassOutputs;++B) Advance(FFlowIONode::PassPin(B));
+            return;
+        }
         if (bTracing)
         {
             FString Info = GetNameSafe(Step.Event->Source.Get()) + FString(TEXT("   /   ")) + GetNameSafe(Step.Event->Instigator.Get());
@@ -499,6 +538,7 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
                 Info += TEXT("    ") + Pair.Key.ToString() + TEXT("=") + ValueString(Pair.Value);
             Record(Step, Info);
         }
+        if (Node.PinListener()) { Advance(Node.EventPin(Step.Event->Output)); return; }
         break;
     case E::Sequence:
         if (bTracing) Record(Step, FString::Printf(TEXT("%d outputs"), Node.Branches));
@@ -549,7 +589,7 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
     case E::Counter:
     {
         int32& Count = State.FindOrAdd(Node.Id);
-        const int32 Limit = Node.Op == E::Counter ? Node.Threshold : 1;
+        const int32 Limit = Node.Op == E::Counter ? FMath::Max(1,Inputs.Read(I,"Threshold",EFlowIOType::Integer).IntValue) : 1;
         const bool Reset = Step.Input == "Reset";
         const bool bAdvance = !Reset && Count < Limit;
         if (Reset) Count = 0;
@@ -561,30 +601,38 @@ void AFlowIOGraphActor::Execute(const FStep& Step)
         return;
     }
     case E::Timer:
+    case E::Delay:
     {
+        const bool Cancel=Node.Op==E::Timer && Step.Input=="Cancel";
+        const float Duration=Cancel ? 0.f : Inputs.Read(I,"Seconds",EFlowIOType::Float).FloatValue;
+        if (!Cancel && (!FMath::IsFinite(Duration) || Duration<0 || (Node.Op==E::Timer && Duration<=0)))
+        {
+            LastError=TEXT("Invalid Seconds input");
+            if (bTracing) Record(Step,LastError);
+            return;
+        }
+        // An invalid replacement must leave the previous timer running.
         uint64 Previous;
-        if (Restartable.RemoveAndCopyValue(Node.Id, Previous))
+        if (Node.Op==E::Timer && Restartable.RemoveAndCopyValue(Node.Id, Previous))
         {
             FTimerHandle Handle;
             if (Timers.RemoveAndCopyValue(Previous, Handle)) GetWorldTimerManager().ClearTimer(Handle);
             PendingSteps.Remove(Previous);
             Waiting.Remove(Previous);
         }
-        if (Step.Input == "Cancel")
+        if (Cancel)
         {
             if (bTracing) Record(Step, TEXT("Cancelled"));
             return;
         }
-    }
-    [[fallthrough]];
-    case E::Delay:
-        if (bTracing) Record(Step, FString::Printf(TEXT("%.2f s"), Node.Seconds));
-        if (Node.Seconds > 0)
+        if (bTracing) Record(Step, FString::Printf(TEXT("%.2f s"),Duration));
+        if (Duration>0)
         {
-            ScheduleDelay(Step,Node.Seconds);
+            ScheduleDelay(Step,Duration);
             return;
         }
         break;
+    }
     case E::Set:
         Variables[Node.Variable] = Inputs.Read(I, "Value", Variables[Node.Variable].Type);
         if (bTracing) Record(Step, Active->FindVariable(Node.Variable)->Name.ToString() + TEXT(" = ") + ValueString(Variables[Node.Variable]));

@@ -176,12 +176,13 @@ namespace FlowIOExamples
         bool bPIE;
         bool bAnnotated;
         bool bBreakpoint;
+        bool bNetwork;
         TSharedRef<int32> Deliveries = MakeShared<int32>(0);
         TWeakObjectPtr<AFlowIOGraphActor> Debug, Peer;
         double Requested = FPlatformTime::Seconds();
     public:
-        explicit FCapture(UFlowIOGraph* Asset, bool bLive=false, bool bTools=false, bool bStop=false)
-            : Graph(Asset), bPIE(bLive), bAnnotated(bTools), bBreakpoint(bStop) {}
+        explicit FCapture(UFlowIOGraph* Asset, bool bLive=false, bool bTools=false, bool bStop=false, bool bServer=false)
+            : Graph(Asset), bPIE(bLive), bAnnotated(bTools), bBreakpoint(bStop), bNetwork(bServer) {}
         virtual bool Update() override
         {
             if (!Window)
@@ -201,6 +202,8 @@ namespace FlowIOExamples
                             for (TActorIterator<AFlowIOGraphActor> It(Context.World()); It; ++It)
                                 if (It->Graph == Graph.Get()) Peer = *It;
                         }
+                    if (bNetwork && Debug.IsValid() && Peer.IsValid() && Debug->GetWorld()->GetNetMode()==NM_Client)
+                        Swap(Debug,Peer);
                     if (!Debug.IsValid() || !Peer.IsValid())
                     {
                         if (FPlatformTime::Seconds() - Requested < 30) return false;
@@ -220,28 +223,31 @@ namespace FlowIOExamples
                 }
                 Workspace = SNew(SFlowIOWorkspace, Graph.Get());
                 if (bAnnotated) Workspace->FindInGraph(TEXT("reinforcement"));
-                Window = SNew(SWindow).ClientSize(Graph->GetName().StartsWith(TEXT("FG_Mission")) ? FVector2f(2048,1272) : FVector2f(1720, 832)).AdjustInitialSizeAndPositionForDPIScale(false)
+                Window = SNew(SWindow).ClientSize(Graph->GetName().StartsWith(TEXT("FG_Mission")) ? FVector2f(3200,1180) : FVector2f(1720, 832)).AdjustInitialSizeAndPositionForDPIScale(false)
                     .AutoCenter(EAutoCenter::None).SaneWindowPlacement(false)
                     .CreateTitleBar(false).UseOSWindowBorder(false).SizingRule(ESizingRule::FixedSize)[Workspace.ToSharedRef()];
                 FSlateApplication::Get().AddWindow(Window.ToSharedRef());
-                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" || Graph->GetFName()=="FG_DoorState" ? 1 : Graph->GetFName()=="FG_Mission_01" ? 11 : 0], true);
+                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" || Graph->GetFName()=="FG_DoorState" ? 1 : Graph->GetFName()=="FG_Mission_01" ? 13 : 0], true);
                 if (Graph->GetFName()=="FG_Mission_Block")
                 {
                     Workspace->GraphView->ClearSelectionSet();
                     for (int I:{7,8,9}) Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[I],true);
                     Workspace->CollapseSelection(TEXT("Check squad and disarm"));
-                    Workspace->FindInGraph(TEXT("AreaClear"));
+                    Workspace->FindInGraph(TEXT("Exited"));
                 }
                 if (bBreakpoint) Workspace->ToggleBreakpoints();
                 Workspace->GraphView->ZoomToFit(false);
                 Start = FPlatformTime::Seconds();
                 if (bPIE)
                 {
+                    if (bNetwork && (!Debug->IsRunning() || Peer->IsRunning() ||
+                        Debug->GetWorld()->GetNetMode()!=NM_ListenServer || Peer->GetWorld()->GetNetMode()!=NM_Client))
+                        UE_LOG(LogTemp,Error,TEXT("Expected a listen server and an inactive client graph"));
                     Routes=SNew(SFlowIORoutes);
                     Routes->SetLines(true);
                     Peer->SetTracing(true);
                     Workspace->SelectTrace(Debug.Get());
-                    for (TActorIterator<AActor> It(GEditor->PlayWorld); It; ++It)
+                    for (TActorIterator<AActor> It(Debug->GetWorld()); It; ++It)
                         {
                         auto* C = It->FindComponentByClass<UFlowIOComponent>();
                         if (!C) continue;
@@ -296,7 +302,7 @@ namespace FlowIOExamples
                 for (auto& P : Pixels) P.A = 255;
                 TArray64<uint8> Encoded;
                 FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, Encoded);
-                const FString Filename = FPaths::ProjectSavedDir() / TEXT("FlowIOCaptures") / (bBreakpoint ? FString(TEXT("FG_Breakpoint.png")) : bAnnotated ? FString(TEXT("FG_Tools.png")) : Graph->GetName() + (bPIE ? TEXT("_PIE.png") : TEXT(".png")));
+                const FString Filename = FPaths::ProjectSavedDir() / TEXT("FlowIOCaptures") / (bNetwork ? FString(TEXT("FG_Authority.png")) : bBreakpoint ? FString(TEXT("FG_Breakpoint.png")) : bAnnotated ? FString(TEXT("FG_Tools.png")) : Graph->GetName() + (bPIE ? TEXT("_PIE.png") : TEXT(".png")));
                 if (!FFileHelper::SaveArrayToFile(Encoded, *Filename))
                     UE_LOG(LogTemp, Error, TEXT("Cannot save %s"), *Filename);
             }
@@ -351,6 +357,26 @@ bool FFlowIOTraceTest::RunTest(const FString& Parameters)
     auto* Guard = LoadObject<UFlowIOGraph>(nullptr, TEXT("/Game/FlowIOExamples/FG_Reinforcements.FG_Reinforcements"));
     if (Guard) { ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Guard,true)); }
     ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Asset,true,false,true));
+    ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOAuthorityCapture, "FlowIO.Editor.ServerTrace",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFlowIOAuthorityCapture::RunTest(const FString& Parameters)
+{
+    if (!FParse::Param(FCommandLine::Get(),TEXT("FlowIOCapture"))) return true;
+    auto* Asset=LoadObject<UFlowIOGraph>(nullptr,TEXT("/Game/FlowIOExamples/FG_Factory.FG_Factory"));
+    if (!Asset) return false;
+    FRequestPlaySessionParams Request;
+    Request.EditorPlaySettings=NewObject<ULevelEditorPlaySettings>();
+    Request.EditorPlaySettings->SetRunUnderOneProcess(true);
+    Request.EditorPlaySettings->SetPlayNetMode(EPlayNetMode::PIE_ListenServer);
+    Request.EditorPlaySettings->SetPlayNumberOfClients(2);
+    Request.bAllowOnlineSubsystem=false;
+    GEditor->RequestPlaySession(Request);
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Asset,true,false,false,true));
     ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
     return true;
 }

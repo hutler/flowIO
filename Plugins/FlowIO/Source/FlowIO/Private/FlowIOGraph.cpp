@@ -5,12 +5,68 @@ FName FFlowIONode::SequencePin(int32 Index)
     return FName(*FString::Printf(TEXT("Then %d"), Index + 1));
 }
 
+FName FFlowIONode::PassPin(int32 Index)
+{
+    return FName(*FString::Printf(TEXT("Pass %d"),Index+1));
+}
+
+FName FFlowIONode::EventPin(FName Output) const
+{
+    // Preserve wires on the primary output when switching an existing listener to Start mode.
+    return Output==Port.Id ? FName("Out") : FName(*(TEXT("Event ")+Output.ToString()));
+}
+
+FName FFlowIONode::FieldPin(FName Output,FName Field) const
+{
+    return Output==Port.Id ? Field : FName(*(Output.ToString()+TEXT(".")+Field.ToString()));
+}
+
+const FFlowIOPort* FFlowIONode::EventPort(FName Output) const
+{
+    if (Port.Id==Output) return &Port;
+    return PinListener() ? AdditionalEvents.FindByPredicate([Output](const auto& P){return P.Id==Output;}) : nullptr;
+}
+
+bool FFlowIONode::IsEventPin(FName Pin) const
+{
+    return Pin=="Out" || (PinListener() && AdditionalEvents.ContainsByPredicate([&](const auto& P){return EventPin(P.Id)==Pin;}));
+}
+
+bool FFlowIONode::OwnsField(FName ExecPin,FName Field) const
+{
+    if (Field=="Source Name" || Field=="Event Name") return true;
+    if (ExecPin=="Out") return Port.Fields.Contains(Field);
+    for (const auto& P:AdditionalEvents)
+        if (EventPin(P.Id)==ExecPin)
+            for (const auto& Pair:P.Fields) if (FieldPin(P.Id,Pair.Key)==Field) return true;
+    return false;
+}
+
 TArray<FFlowIOPin> FFlowIONode::Pins(const UFlowIOGraph& Asset) const
 {
     TArray<FFlowIOPin> Result;
     auto Exec = [&](FName Name, bool Input = false) { Result.Add({Name, Input, true}); };
     auto Data = [&](FName Name, bool Input, EFlowIOType Type) { Result.Add({Name, Input, false, Type}); };
     using E = EFlowIOOp;
+    if (PinListener())
+    {
+        Exec("Start",true);
+        Exec("Stop",true);
+        for (int32 I=0;I<FMath::Clamp(PassOutputs,0,32);++I) Exec(PassPin(I));
+        auto AddEvent=[&](const FFlowIOPort& P)
+        {
+            Exec(EventPin(P.Id));
+            TArray<FName> Names;
+            P.Fields.GetKeys(Names);
+            Names.Sort(FNameLexicalLess());
+            for (FName Name:Names) Data(FieldPin(P.Id,Name),false,P.Fields[Name]);
+        };
+        AddEvent(Port);
+        for (const auto& P:AdditionalEvents) AddEvent(P);
+        Data("Source Name",false,EFlowIOType::Name);
+        Data("Event Name",false,EFlowIOType::Name);
+        return Result;
+    }
     if (!IsEvent() && !LocalRoot() && Op != E::IsMissionState && !(Op==E::Reroute && !bExecWire) && Op != E::Entry && Op != E::Get && Op != E::And && Op != E::Compare) Exec("In", true);
     switch (Op)
     {
@@ -75,12 +131,12 @@ TArray<FFlowIOPin> FFlowIONode::Pins(const UFlowIOGraph& Asset) const
     case E::Gate:
         Exec("Open",true); Exec("Close",true); Exec("Toggle",true); Exec("Out"); break;
     case E::Counter:
-        Exec("Reset",true); Exec("Reached"); break;
+        Exec("Reset",true); Exec("Reached"); Data("Threshold",true,EFlowIOType::Integer); break;
     case E::DoOnce:
         Exec("Reset",true); Exec("Out"); break;
     case E::Timer:
-        Exec("Cancel",true); Exec("Out"); break;
-    case E::Delay: Exec("Out"); break;
+        Exec("Cancel",true); Exec("Out"); Data("Seconds",true,EFlowIOType::Float); break;
+    case E::Delay: Exec("Out"); Data("Seconds",true,EFlowIOType::Float); break;
     case E::Branch:
         Exec("True"); Exec("False"); Data("Condition", true, EFlowIOType::Bool);
         break;
@@ -254,6 +310,17 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
         {
             if ((N.IsEvent() || N.Op == E::CallInput || N.Op == E::WaitForOutput) && (N.TargetName.IsNone() || N.Port.Id.IsNone()))
                 return Fail(N.Id, TEXT("Specify Target Name and Port ID"));
+            if (N.PinListener())
+            {
+                if (N.PassOutputs<0 || N.PassOutputs>32) return Fail(N.Id,TEXT("Pass Outputs must be between 0 and 32"));
+                TSet<FName> Outputs{N.Port.Id};
+                for (const auto& P:N.AdditionalEvents)
+                {
+                    if (P.Id.IsNone() || Outputs.Contains(P.Id)) return Fail(N.Id,TEXT("Each listener output needs a distinct event name"));
+                    for (const auto& Pair:P.Fields) if (Pair.Key.IsNone()) return Fail(N.Id,TEXT("Event fields need names"));
+                    Outputs.Add(P.Id);
+                }
+            }
             if (N.Op == E::Listener && (!N.ListenerClass || N.ListenerClass->HasAnyClassFlags(CLASS_Abstract)))
                 return Fail(N.Id, TEXT("Choose a concrete listener class"));
             if (N.Op == E::CallInput && N.DeliveryMode != EFlowIODeliveryMode::Immediate)
@@ -289,6 +356,10 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
     }
 
     TArray<TArray<int32>> Exec, Data;
+    TArray<TArray<FSocket>> Reads;
+    Reads.SetNum(Nodes.Num());
+    struct FActivation { int32 Origin; FName Pin; int32 First; };
+    TArray<FActivation> Activations;
     Exec.SetNum(Nodes.Num());
     Data.SetNum(Nodes.Num());
     for (int32 LinkIndex = 0; LinkIndex < Links.Num() + (PreviewLink ? 1 : 0); ++LinkIndex)
@@ -306,13 +377,19 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
         {
             if (Plan.Next.Contains(From)) return Fail(L.From, TEXT("Use Sequence to split execution"));
             Plan.Next.Add(From, To);
-            Exec[*A].Add(*B);
+            // An armed listener has separate entry points. Start only runs the pass pins,
+            // Stop is a sink, and each emitted event starts a new data context.
+            if (Nodes[*B].PinListener() && L.Input=="Stop") continue;
+            if (Nodes[*A].PinListener() && Nodes[*A].IsEventPin(L.Output))
+                Activations.Add({*A,L.Output,*B});
+            else Exec[*A].Add(*B);
         }
         else
         {
             if (Plan.Sources.Contains(To)) return Fail(L.To, TEXT("Only one source per data input"));
             Plan.Sources.Add(To, From);
             Data[*B].Add(*A);
+            Reads[*B].Add(From);
         }
     }
 
@@ -340,7 +417,7 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
         TArray<int32> Degree, Depth, Ready;
         Degree.Init(0, Nodes.Num());
         Depth.Init(0, Nodes.Num());
-        auto IsWait = [&](int32 I) { return !bData && (Nodes[I].Op == E::Delay || Nodes[I].Op == E::Timer) && Nodes[I].Seconds > 0; };
+        auto IsWait = [&](int32 I) { return !bData && (Nodes[I].Op == E::Delay || Nodes[I].Op == E::Timer) && Nodes[I].Seconds > 0 && !Plan.Sources.Contains({I,"Seconds"}); };
         for (int32 I = 0; I < Nodes.Num(); ++I)
             if (!IsWait(I)) for (int32 J : Edges[I]) ++Degree[J];
         for (int32 I = 0; I < Nodes.Num(); ++I) if (!Degree[I]) Ready.Add(I);
@@ -364,22 +441,32 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
     if (bCheckSettings && (Plan.Entry == INDEX_NONE) != (Plan.Return == INDEX_NONE))
         return Fail({}, TEXT("Entry and Return must be paired"));
     // Every reachable consumer must read only its own event, including via pure nodes.
-    auto Roots = Plan.Events;
-    for (int32 I=0;I<Nodes.Num();++I) if (Nodes[I].LocalRoot()) Roots.Add(I);
-    if (Plan.Entry != INDEX_NONE) Roots.Add(Plan.Entry);
-    for (int32 Root : Roots)
+    for (int32 I=0;I<Nodes.Num();++I)
+        if ((Nodes[I].IsEvent() && !Nodes[I].PinListener()) || Nodes[I].LocalRoot() || I==Plan.Entry)
+            Activations.Add({I,"Out",I});
+    TArray<int32> Roots;
+    for (const auto& Activation:Activations)
     {
+        const int32 Root=Activation.Origin;
+        Roots.Add(Activation.First);
         TSet<int32> Visited;
-        TArray<int32> Pending{Root};
+        TArray<int32> Pending{Activation.First};
         while (!Pending.IsEmpty())
         {
             const int32 I = Pending.Pop();
             if (Visited.Contains(I)) continue;
             Visited.Add(I);
-            if ((Nodes[I].IsEvent() || Nodes[I].LocalRoot() || Nodes[I].Op == E::Entry) && I != Root) return Fail(Nodes[Root].Id, TEXT("Data belongs to another event"));
             Pending.Append(Exec[I]);
-            for (int32 Producer : Data[I])
-                if (Nodes[Producer].Op != E::CallSubgraph) Pending.Add(Producer);
+            for (const auto& Read:Reads[I])
+            {
+                const auto& Producer=Nodes[Read.Key];
+                if (Producer.IsEvent() || Producer.LocalRoot() || Producer.Op==E::Entry)
+                {
+                    if (Read.Key!=Root || (Producer.PinListener() && !Producer.OwnsField(Activation.Pin,Read.Value)))
+                        return Fail(Nodes[I].Id,TEXT("Data belongs to another event"));
+                }
+                else if (Producer.Op!=E::CallSubgraph) Pending.Add(Read.Key);
+            }
         }
         if (Root == Plan.Entry && bCheckSettings && !Visited.Contains(Plan.Return))
             return Fail(Nodes[Root].Id, TEXT("Entry cannot reach Return"));
@@ -396,7 +483,11 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
             if (Seen.Contains(I)) continue;
             Seen.Add(I);
             if (Data[I].Contains(Call)) return Fail(Nodes[I].Id, TEXT("Result requires successful subgraph execution"));
-            Pending.Append(Data[I]);
+            // A payload read cannot execute the listener's Start / Pass branch.
+            for (int32 Source:Data[I])
+                if (!Nodes[Source].IsEvent() && !Nodes[Source].LocalRoot() &&
+                    Nodes[Source].Op!=E::Entry && Nodes[Source].Op!=E::CallSubgraph)
+                    Pending.Add(Source);
             if (I != Call) Pending.Append(Exec[I]);
             else if (auto* Timeout=Plan.Next.Find(FSocket(I,"Timeout"))) Pending.Add(Timeout->Key);
         }

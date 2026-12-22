@@ -1,7 +1,9 @@
 #include "FactoryDemo.h"
+#include "FlowIOAcceptance.h"
 #include "Camera/CameraComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/Canvas.h"
+#include "Net/UnrealNetwork.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -40,6 +42,8 @@ void AFactoryButton::Press(AActor* Initiator)
 
 AFactoryDoor::AFactoryDoor()
 {
+    bReplicates=true;
+    bAlwaysRelevant=true;
     IO->SetTargetName("FactoryDoors");
     IO->Inputs.AddDefaulted_GetRef().Id = "Open";
     auto& SetOpen = IO->Inputs.AddDefaulted_GetRef();
@@ -59,10 +63,29 @@ void AFactoryDoor::BeginPlay()
     Super::BeginPlay();
     // A streamed level can become visible again before GC destroys its actors.
     IO->InputReceived.RemoveAll(this);
+    if (GetNetMode()==NM_Client)
+    {
+        ClosedPosition=GetActorLocation();
+        OnRep_Open();
+        return;
+    }
     if (bOpen) Close();
     Opens = 0;
     ClosedPosition = GetActorLocation();
     IO->InputReceived.AddUObject(this, &AFactoryDoor::Receive);
+}
+
+void AFactoryDoor::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+    Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+    DOREPLIFETIME(AFactoryDoor,bOpen);
+    DOREPLIFETIME(AFactoryDoor,Opens);
+}
+
+void AFactoryDoor::OnRep_Open()
+{
+    if (HasActorBegunPlay() || IsActorBeginningPlay())
+        SetActorLocation(ClosedPosition + FVector(0,0,bOpen ? 320 : 0));
 }
 
 void AFactoryDoor::Receive(FName Port, const FFlowIOEvent& Event)
@@ -178,6 +201,13 @@ void AFactoryDirector::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
     if (!Button || !Backup || !Squad || !SquadRunner || Doors.Num() < 3) return;
+    if (GetNetMode()!=NM_Standalone)
+    {
+        if (FParse::Param(FCommandLine::Get(),TEXT("FlowIONetTest"))) CheckNetwork();
+        auto* Local=Cast<AFactoryController>(GetWorld()->GetFirstPlayerController());
+        if (Local && Local->IsLocalController() && Local->WasInputKeyJustPressed(EKeys::E)) Local->ServerPressButton();
+        return;
+    }
     if (bExercisePIE || (!GIsEditor && FParse::Param(FCommandLine::Get(), TEXT("FlowIOAcceptance"))))
     {
         Elapsed += DeltaSeconds;
@@ -265,14 +295,73 @@ void AFactoryDirector::Exercise()
         }
         Verify(bExact && ExpectedInitiators.IsEmpty(), TEXT("distinct interaction snapshots"));
         UE_LOG(LogTemp, Display, TEXT("FLOWIO_ACCEPTANCE %s"), bPassed ? TEXT("PASS") : TEXT("FAIL"));
-        if (!GIsEditor) FPlatformMisc::RequestExitWithStatus(false, bPassed ? 0 : 1);
+        if (!GIsEditor) FinishFlowIOAcceptance(TEXT("Factory"),bPassed);
     }
+}
+
+void AFactoryController::ServerPressButton_Implementation()
+{
+    UWorld* W=GetWorld();
+    if (!W || !PlayerState || !HasAuthority() || W->GetTimeSeconds()<NextPress) return;
+    TActorIterator<AFactoryDirector> Director(W);
+    if (!Director || !Director->HasActorBegunPlay() || !IsValid(Director->Button) ||
+        Director->Button->GetWorld()!=W || !Director->Button->HasActorBegunPlay()) return;
+    NextPress=W->GetTimeSeconds()+.5;
+    Director->Button->Press(this);
+}
+
+void AFactoryDirector::CheckNetwork()
+{
+    if (bNetChecked || !IsValid(Doors[0]) || !IsValid(Doors[1]) || !IsValid(Doors[2])) return;
+    auto* W=GetWorld();
+    const bool Client=GetNetMode()==NM_Client;
+    auto* PC=Cast<AFactoryController>(W->GetFirstPlayerController());
+    if (Client && (!PC || !PC->IsLocalController() || !PC->PlayerState)) return;
+    if (!bNetReady)
+    {
+        int32 Graphs=0;
+        for (TActorIterator<AFlowIOGraphActor> It(W);It;++It)
+        {
+            if (!It->Graph || !It->HasActorBegunPlay()) continue;
+            if (It->IsRunning()==Client || (Client && It->Start()))
+            {
+                UE_LOG(LogTemp,Error,TEXT("FLOWIO_NET FAIL authority"));
+                bNetChecked=true;
+                return;
+            }
+            It->SetTracing(true);
+            ++Graphs;
+        }
+        if (!Graphs) return;
+        UE_LOG(LogTemp,Display,TEXT("FLOWIO_NET READY mode=%d graphs=%d active=%d"),int(GetNetMode()),Graphs,!Client);
+        bNetReady=true;
+        if (Client && FParse::Param(FCommandLine::Get(),TEXT("FlowIOPress")))
+        {
+            PC->ServerPressButton();
+            UE_LOG(LogTemp,Display,TEXT("FLOWIO_NET PRESS"));
+        }
+    }
+    if (Doors[0]->Opens>1 || Doors[1]->Opens>1 || Doors[2]->Opens || Doors[2]->bOpen)
+    {
+        UE_LOG(LogTemp,Error,TEXT("FLOWIO_NET FAIL duplicate or unrelated door"));
+        bNetChecked=true;
+        return;
+    }
+    if (!Doors[0]->bOpen || !Doors[1]->bOpen || Doors[0]->Opens!=1 || Doors[1]->Opens!=1) return;
+    int32 Commands=0;
+    for (TActorIterator<AFlowIOGraphActor> It(W);It;++It)
+        for (const auto& Entry : It->GetTrace())
+            if (Entry.Action.StartsWith(TEXT("CallInput")) && Entry.Description.Contains(TEXT("2/2 delivered"))) ++Commands;
+    if (Commands!=(Client?0:1)) { UE_LOG(LogTemp,Error,TEXT("FLOWIO_NET FAIL command count %d"),Commands); }
+    else UE_LOG(LogTemp,Display,TEXT("FLOWIO_NET PASS mode=%d opens=1,1,0 commands=%d"),int(GetNetMode()),Commands);
+    bNetChecked=true;
 }
 
 AFactoryMode::AFactoryMode()
 {
     DefaultPawnClass = nullptr;
     HUDClass = AFactoryHUD::StaticClass();
+    PlayerControllerClass=AFactoryController::StaticClass();
 }
 
 void AFactoryHUD::DrawHUD()
@@ -299,6 +388,11 @@ void AFactoryHUD::DrawHUD()
             Door->bOpen ? Teal : FLinearColor(.99f,.52f,.14f,1), X-72*S,H*.5f+3*S,nullptr,1.2f*S);
     }
     DrawRect(Ink, 0,H-80*S,W,80*S);
+    if (GetNetMode()!=NM_Standalone)
+    {
+        DrawText(TEXT("[E]  Press button     /     Server controls the doors"),Teal,22*S,H-64*S,nullptr,1.3f*S);
+        return;
+    }
     DrawText(TEXT("[E]  Press button      [T]  Add door      [R]  Rename second door      [C]  Close doors"), Teal,
         22*S, H-64*S, nullptr, 1.3f*S);
     DrawText(TEXT("[K]  Lose member      [J]  Drop to one      [F]  Refill squad      [G]  Toggle guard"), FLinearColor::White,

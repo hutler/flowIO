@@ -118,6 +118,8 @@ namespace FlowIOEditor
                 else if (Out && In && Out->PinType.PinCategory == "exec")
                 {
                     auto* Node = Cast<UFlowIOEdNode>(Out->GetOwningNode());
+                    if (Node && Node->Rule.PinListener())
+                        Params.WireColor=Node->Rule.IsEventPin(Out->PinName) ? FLinearColor(1,.43f,.15f) : FLinearColor(.15f,.84f,1);
                     if (Node && Node->Canvas()->bTracing)
                     {
                         const auto Key = UFlowIOEdNode::Endpoint(Out);
@@ -132,6 +134,20 @@ namespace FlowIOEditor
                 if (HoveredPins.Num()) ApplyHoverDeemphasis(Out, In, Params.WireThickness, Params.WireColor);
             }
         }
+    };
+
+    class SListenerExecPin final : public SGraphPin
+    {
+        FLinearColor Tint;
+    public:
+        SLATE_BEGIN_ARGS(SListenerExecPin) {} SLATE_END_ARGS()
+        void Construct(const FArguments&,UEdGraphPin* Pin,bool bEvent)
+        {
+            Tint=bEvent ? FLinearColor(1.f,.43f,.15f) : FLinearColor(.15f,.84f,1.f);
+            SGraphPin::Construct(SGraphPin::FArguments(),Pin);
+        }
+        virtual FSlateColor GetPinTextColor() const override { return Tint; }
+        virtual FSlateColor GetPinColor() const override { return Tint; }
     };
 
     class SValuePin : public SGraphPin
@@ -240,9 +256,9 @@ namespace FlowIOEditor
             const bool bEndpoint = N.IsEvent() || N.Op == EFlowEditorOp::CallInput || N.Op == EFlowEditorOp::WaitForOutput;
             const bool bVariable = N.Op == EFlowEditorOp::Get || N.Op == EFlowEditorOp::Set;
             const bool Controls=N.Op==EFlowEditorOp::EnableListener || N.Op==EFlowEditorOp::DisableListener;
-            const bool bConfig = Controls || bEndpoint || bVariable || N.Op == EFlowEditorOp::Delay || N.Op == EFlowEditorOp::Timer ||
-                N.Op == EFlowEditorOp::Counter || N.Op == EFlowEditorOp::Gate || N.Op == EFlowEditorOp::CallSubgraph;
+            const bool bConfig = Controls || bEndpoint || bVariable || N.Op == EFlowEditorOp::Gate || N.Op == EFlowEditorOp::CallSubgraph;
             FString Heading = bConfig ? Label(N.Op).ToString() : Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
+            if (N.Op==EFlowEditorOp::Timer || N.Op==EFlowEditorOp::Delay) Heading=Label(N.Op).ToString();
             if (N.Op == EFlowEditorOp::Listener && N.ListenerClass && N.ListenerClass != UFlowIOListener::StaticClass())
                 Heading = N.ListenerClass->GetDisplayNameText().ToString();
             FString Config;
@@ -257,7 +273,8 @@ namespace FlowIOEditor
                 Config=Def?Def->TargetName.ToString()+TEXT("  ·  ")+Def->Port.Id.ToString():FString(TEXT("[missing listener]"));
             }
             if (bEndpoint) Config = N.TargetName.ToString() + TEXT("  ·  ") + N.Port.Id.ToString();
-            if (N.Op==EFlowEditorOp::Listener && !N.bInitiallyEnabled) Config+=TEXT("  /  Starts off");
+            if (N.PinListener()) Config=N.TargetName.ToString()+TEXT("   /   Start by pin");
+            if (N.Op==EFlowEditorOp::Listener && !N.PinListener() && !N.bInitiallyEnabled) Config+=TEXT("  /  Starts off");
             if (N.Op == EFlowEditorOp::WaitForOutput)
                 Config += FString::Printf(TEXT("  /  %s  %.3g s"), N.WaitMode == EFlowIOWait::All ? TEXT("All") : TEXT("Any"), N.Seconds);
             if (bVariable)
@@ -266,9 +283,7 @@ namespace FlowIOEditor
                 Config = V ? V->Name.ToString() : TEXT("[missing variable]");
             }
             if (N.Op == EFlowEditorOp::CallSubgraph) Config = GetNameSafe(N.Subgraph.Get());
-            if (N.Op == EFlowEditorOp::Counter) Config = FString::Printf(TEXT("Threshold   /   %d"), N.Threshold);
             if (N.Op == EFlowEditorOp::Gate) Config = N.bStartOpen ? TEXT("Starts open") : TEXT("Starts closed");
-            if (N.Op == EFlowEditorOp::Delay || N.Op == EFlowEditorOp::Timer) Config = FString::Printf(TEXT("%.3g s"), N.Seconds);
             auto Inner = SNew(SVerticalBox)
                 +SVerticalBox::Slot().AutoHeight().Padding(2,2,2,0)
                 [
@@ -306,6 +321,9 @@ namespace FlowIOEditor
         }
         virtual TSharedPtr<SGraphPin> CreatePinWidget(UEdGraphPin* Pin) const override
         {
+            const auto& Rule=CastChecked<UFlowIOEdNode>(GraphNode)->Rule;
+            if (Rule.PinListener() && Pin->Direction==EGPD_Output && Pin->PinType.PinCategory=="exec")
+                return SNew(SListenerExecPin,Pin,Rule.IsEventPin(Pin->PinName));
             if (!Pin->bDefaultValueIsIgnored && Pin->Direction == EGPD_Input && Pin->PinType.PinCategory != "exec") return SNew(SValuePin, Pin);
             auto Widget=SGraphNode::CreatePinWidget(Pin);
             if (Widget && CastChecked<UFlowIOEdNode>(GraphNode)->Rule.Op==EFlowEditorOp::Reroute)
@@ -352,6 +370,7 @@ namespace FlowIOEditor
             FScopedTransaction Transaction(NSLOCTEXT("FlowIO","New","Add FlowIO node"));
             FFlowIONode Rule;
             Rule.Op = Op;
+            Rule.bStartByPin=Op==EFlowEditorOp::Listener;
             Rule.Variable = Variable;
             Rule.Reference=Reference;
             Rule.Stage=Stage;
@@ -473,9 +492,24 @@ void UFlowIOEdNode::AllocateDefaultPins()
         UEdGraphPin* Pin = CreatePin(Desc.bInput ? EGPD_Input : EGPD_Output,
             Desc.bExec ? FName("exec") : Category(Desc.Type), Desc.Name);
         Pin->bDefaultValueIsIgnored = Desc.bExec || Rule.Op==EFlowIOOp::Reroute;
+        if (Rule.PinListener() && Desc.bExec)
+        {
+            if (Desc.bInput)
+                Pin->PinToolTip=Desc.Name=="Start" ? TEXT("Subscribe and run the pass outputs in order") : TEXT("Unsubscribe from all events on this listener");
+            else if (Rule.IsEventPin(Desc.Name))
+            {
+                FName Event=Rule.Port.Id;
+                for (const auto& P:Rule.AdditionalEvents) if (Rule.EventPin(P.Id)==Desc.Name) Event=P.Id;
+                Pin->PinFriendlyName=Event.IsNone()? INVTEXT("Choose event") : FText::FromName(Event);
+                Pin->PinToolTip=TEXT("Exec on each ")+Event.ToString()+TEXT(" event");
+            }
+            else Pin->PinToolTip=TEXT("Continue immediately after Start, without waiting for an event");
+        }
         if (!Desc.bExec && Desc.bInput)
         {
             auto V = Rule.Defaults.FindRef(Desc.Name);
+            if ((Rule.Op==EFlowIOOp::Delay || Rule.Op==EFlowIOOp::Timer) && Desc.Name=="Seconds") V.FloatValue=Rule.Seconds;
+            if (Rule.Op==EFlowIOOp::Counter && Desc.Name=="Threshold") V.IntValue=Rule.Threshold;
             V.Type = Desc.Type;
             Pin->DefaultValue = Text(V);
             Pin->PinToolTip = Desc.Name.ToString() + TEXT(" • ") + Category(Desc.Type).ToString();
@@ -489,7 +523,9 @@ void UFlowIOEdNode::PinDefaultValueChanged(UEdGraphPin* Pin)
     if (Parse(Pin->PinType.PinCategory, Pin->DefaultValue, Value))
     {
         Modify();
-        Rule.Defaults.Add(Pin->PinName, Value);
+        if ((Rule.Op==EFlowIOOp::Delay || Rule.Op==EFlowIOOp::Timer) && Pin->PinName=="Seconds") Rule.Seconds=Value.FloatValue;
+        else if (Rule.Op==EFlowIOOp::Counter && Pin->PinName=="Threshold") Rule.Threshold=Value.IntValue;
+        else Rule.Defaults.Add(Pin->PinName, Value);
         Canvas()->Store();
     }
 }
@@ -545,7 +581,11 @@ FText UFlowIOEdNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
             Rule.DeliveryMode == EFlowIODeliveryMode::WaitForTarget ? TEXT("Wait for Target") : TEXT("Remember State"), Rule.Lifetime);
     if (Rule.IsEvent() || Rule.Op == EFlowEditorOp::CallInput || Rule.Op == EFlowEditorOp::WaitForOutput)
         Title += FString::Printf(TEXT("\n%s  ·  %s"), *Rule.TargetName.ToString(), *Rule.Port.Id.ToString());
-    if (Rule.Op == EFlowEditorOp::Delay || Rule.Op == EFlowEditorOp::Timer) Title += FString::Printf(TEXT("  %.2g s"), Rule.Seconds);
+    if (Rule.Op == EFlowEditorOp::Delay || Rule.Op == EFlowEditorOp::Timer)
+    {
+        const auto* Duration=FindPin(FName("Seconds"),EGPD_Input);
+        if (!Duration || Duration->LinkedTo.IsEmpty()) Title += FString::Printf(TEXT("  %.2g s"), Rule.Seconds);
+    }
     if (Rule.Op == EFlowEditorOp::Compare)
     {
         const TCHAR* Signs[] = { TEXT("=="), TEXT("!="), TEXT(">"), TEXT(">="), TEXT("<"), TEXT("<=") };

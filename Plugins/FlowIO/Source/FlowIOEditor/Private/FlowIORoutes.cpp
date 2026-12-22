@@ -46,6 +46,7 @@ void FFlowIORouteIndex::Read(AFlowIOGraphActor* Runner)
     Instances.Add(Runner);
     TMap<FGuid,const FFlowIONode*> Nodes;
     TMap<FGuid,TArray<FGuid>> Next;
+    TMap<TPair<FGuid,FName>,FGuid> EventTargets;
     TMap<FGuid,int32> Degree;
     for (auto& N : Asset->Nodes) Nodes.Add(N.Id,&N);
     for (auto& Link : Asset->Links)
@@ -56,45 +57,63 @@ void FFlowIORouteIndex::Read(AFlowIOGraphActor* Runner)
         if (!N || !Nodes.Contains(Link.To)) continue;
         const auto Pins = N->Pins(*Asset);
         if (Pins.ContainsByPredicate([&](const auto& P){return !P.bInput && P.bExec && P.Name == Link.Output;}))
-            Next.FindOrAdd(Link.From).Add(Link.To);
+        {
+            if (Nodes[Link.To]->PinListener() && Link.Input=="Stop") continue;
+            if (N->PinListener() && N->IsEventPin(Link.Output))
+                EventTargets.Add({Link.From,Link.Output},Link.To);
+            else Next.FindOrAdd(Link.From).Add(Link.To);
+        }
     }
     for (const auto& N:Asset->Nodes)
         if (N.Op==EOp::CallEvent && Nodes.Contains(N.Reference)) Next.FindOrAdd(N.Id).AddUnique(N.Reference);
     for (const auto& Event : Asset->Nodes)
     {
         if (!Event.IsEvent()) continue;
-        // Visit each reachable command once per event, including graphs with cycles.
-        TArray<FGuid> Pending{Event.Id};
-        TSet<FGuid> Seen;
-        for (int32 I=0; I<Pending.Num(); ++I)
+        auto VisitEvent=[&](const FFlowIOPort& Port)
         {
-            FGuid Id = Pending[I];
-            if (Seen.Contains(Id)) continue;
-            Seen.Add(Id);
-            if (auto* Edges = Next.Find(Id)) Pending.Append(*Edges);
-            const auto* Command = Nodes.FindRef(Id);
-            if (!Command || Command->Op != EOp::CallInput) continue;
-            int32 Slot = Rows.AddDefaulted();
-            auto& Row = Rows[Slot];
-            Row.Runner = Runner;
-            Row.Graph = Asset;
-            Row.Source = Event;
-            Row.Target = *Command;
-            Incoming.FindOrAdd(Command->TargetName).Add(Slot);
-            Outgoing.FindOrAdd(Event.TargetName).Add(Slot);
-            if (Command->DeliveryMode != EFlowIODeliveryMode::Immediate) continue;
-            // Any extra wire, even a data edge, makes this a graph-only route.
-            if (Degree.FindRef(Event.Id)!=1 || Degree.FindRef(Id)!=1 || !Next.Contains(Event.Id)) continue;
-            const auto* Mid = Nodes.FindRef(Next[Event.Id][0]);
-            if (Mid == Command) Row.bSimple = true;
-            else if (Mid && Mid->Op == EOp::Delay && Degree.FindRef(Mid->Id)==2 &&
-                Next.Contains(Mid->Id) && Next[Mid->Id][0]==Id)
+            // Visit each reachable command once per event, including graphs with cycles.
+            TArray<FGuid> Pending;
+            if (Event.PinListener())
             {
-                Row.bSimple = true;
-                Row.Delay = Mid->Id;
-                Row.Seconds = Mid->Seconds;
+                const auto* Target=EventTargets.Find({Event.Id,Event.EventPin(Port.Id)});
+                if (!Target) return;
+                Pending.Add(*Target);
             }
-        }
+            else Pending.Add(Event.Id);
+            TSet<FGuid> Seen;
+            for (int32 I=0; I<Pending.Num(); ++I)
+            {
+                FGuid Id = Pending[I];
+                if (Seen.Contains(Id)) continue;
+                Seen.Add(Id);
+                if (auto* Edges = Next.Find(Id)) Pending.Append(*Edges);
+                const auto* Command = Nodes.FindRef(Id);
+                if (!Command || Command->Op != EOp::CallInput) continue;
+                int32 Slot = Rows.AddDefaulted();
+                auto& Row = Rows[Slot];
+                Row.Runner = Runner;
+                Row.Graph = Asset;
+                Row.Source = Event;
+                Row.Source.Port=Port;
+                Row.Target = *Command;
+                Incoming.FindOrAdd(Command->TargetName).Add(Slot);
+                Outgoing.FindOrAdd(Event.TargetName).Add(Slot);
+                if (Event.PinListener() || Command->DeliveryMode != EFlowIODeliveryMode::Immediate) continue;
+                // Any extra wire, even a data edge, makes this a graph-only route.
+                if (Degree.FindRef(Event.Id)!=1 || Degree.FindRef(Id)!=1 || !Next.Contains(Event.Id)) continue;
+                const auto* Mid = Nodes.FindRef(Next[Event.Id][0]);
+                if (Mid == Command) Row.bSimple = true;
+                else if (Mid && Mid->Op == EOp::Delay && Degree.FindRef(Mid->Id)==2 &&
+                    Next.Contains(Mid->Id) && Next[Mid->Id][0]==Id)
+                {
+                    Row.bSimple = true;
+                    Row.Delay = Mid->Id;
+                    Row.Seconds = Mid->Seconds;
+                }
+            }
+        };
+        VisitEvent(Event.Port);
+        if (Event.PinListener()) for (const auto& P:Event.AdditionalEvents) VisitEvent(P);
     }
 }
 

@@ -9,11 +9,22 @@
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Text/STextBlock.h"
 
+static const TCHAR* FlowIONetLabel(const UWorld* World)
+{
+    switch (World->GetNetMode())
+    {
+    case NM_DedicatedServer: return TEXT("Dedicated server");
+    case NM_ListenServer: return TEXT("Listen server");
+    case NM_Client: return TEXT("Client");
+    default: return TEXT("Standalone");
+    }
+}
+
 static FString FlowIODebugName(const AFlowIOGraphActor* Runner)
 {
     const auto* World = Runner->GetWorld();
     return FString::Printf(TEXT("PIE %d   /   %s   /   %s   [%s]"), World->GetPackage()->GetPIEInstanceID(),
-        *World->GetName(), *Runner->GetActorLabel(), *Runner->GetName());
+        FlowIONetLabel(World), *Runner->GetActorLabel(), *Runner->GetName());
 }
 
 FText SFlowIOWorkspace::DebugLabel() const
@@ -31,23 +42,33 @@ TSharedRef<SWidget> SFlowIOWorkspace::MissionMonitor()
         .BorderBackgroundColor(FLinearColor(.012f,.056f,.068f))
         .Visibility_Lambda([this]
         {
-            return DebugActor.IsValid() && !DebugActor->MissionState.IsNone() ? EVisibility::Visible : EVisibility::Collapsed;
+            return DebugActor.IsValid() ? EVisibility::Visible : EVisibility::Collapsed;
         })
         [
             SNew(SVerticalBox)
             +SVerticalBox::Slot().AutoHeight()
-            [SNew(STextBlock).Text(INVTEXT("MISSION STATE")).ColorAndOpacity(FLinearColor(.34f,.85f,.78f))]
+            [SNew(STextBlock).ColorAndOpacity(FLinearColor(.34f,.85f,.78f))
+                .OverflowPolicy(ETextOverflowPolicy::Ellipsis).Text_Lambda([this]
+            {
+                const auto* Runner=DebugActor.Get();
+                if (!Runner || !Runner->GetWorld()) return FText::GetEmpty();
+                return FText::FromString(FString::Printf(TEXT("%s    /    %s"),FlowIONetLabel(Runner->GetWorld()),
+                    Runner->bAuthorityOnly ? TEXT("Authority only") : TEXT("Local execution")));
+            })]
             +SVerticalBox::Slot().AutoHeight().Padding(0,3)
             [SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold",16)).Text_Lambda([this]
             {
-                return DebugActor.IsValid() ? FText::FromName(DebugActor->MissionState) : FText::GetEmpty();
+                const auto* Runner=DebugActor.Get();
+                if (!Runner) return FText::GetEmpty();
+                return Runner->MissionState.IsNone() ? FText::FromString(Runner->GetActorLabel()) :
+                    FText::Format(INVTEXT("Mission  /  {0}"),FText::FromName(Runner->MissionState));
             })]
             +SVerticalBox::Slot().AutoHeight()
             [SNew(STextBlock).OverflowPolicy(ETextOverflowPolicy::Ellipsis).Text_Lambda([this]
             {
                 const auto* Runner=DebugActor.Get();
                 if (!Runner || !Runner->Graph) return FText::GetEmpty();
-                FString Line=FString::Printf(TEXT("Pending   %d"),Runner->GetWaiting().Num());
+                FString Line=FString::Printf(TEXT("Trace   %d / 128     ·     Pending   %d"),Runner->GetTrace().Num(),Runner->GetWaiting().Num());
                 for (const auto& Var:Runner->Graph->Variables)
                 {
                     FFlowIOValue Value;
@@ -71,7 +92,7 @@ TSharedRef<SWidget> SFlowIOWorkspace::DebugMenu()
         if (Context.WorldType != EWorldType::PIE || !Context.World()) continue;
         for (TActorIterator<AFlowIOGraphActor> It(Context.World()); It; ++It)
         {
-            if (It->Graph != Canvas->Asset()) continue;
+            if (It->Graph != Canvas->Asset() || !It->IsRunning()) continue;
             TWeakObjectPtr<AFlowIOGraphActor> Weak(*It);
             bFound = true;
             Menu.AddMenuEntry(FText::FromString(FlowIODebugName(*It)), FText(), FSlateIcon(),
@@ -105,7 +126,7 @@ void SFlowIOWorkspace::SelectTrace(AFlowIOGraphActor* Runner)
 EActiveTimerReturnType SFlowIOWorkspace::UpdateTrace(double Now, float Delta)
 {
     auto* Runner = DebugActor.Get();
-    if (!Runner || !Runner->IsTracing() || Runner->Graph != Canvas->Asset())
+    if (!Runner || !Runner->IsRunning() || !Runner->IsTracing() || Runner->Graph != Canvas->Asset())
     {
         SelectTrace(nullptr);
         return EActiveTimerReturnType::Stop;

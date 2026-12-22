@@ -1267,6 +1267,140 @@ namespace FlowIOTests
     };
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOControlDataPins,"FlowIO.Graph.ControlDataPins",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOControlDataPins::RunTest(const FString&)
+{
+    using namespace FlowIOTests;
+    FTestWorld Scene;
+    FBuilder B;
+    auto& Pulse=B.Add(E::OnOutput,"Switch","Pulse");
+    Pulse.Port.Fields.Add("Limit",EFlowIOType::Integer);
+    Pulse.Port.Fields.Add("Duration",EFlowIOType::Float);
+    auto* Switch=Scene.Spawn("Switch",{},Pulse.Port);
+    B.Add(E::Delay).Seconds=10;
+    B.Add(E::Counter).Threshold=5;
+    B.Add(E::CallInput,"Door","Open");
+    B.Link(0,1); B.Link(0,1,"Duration","Seconds");
+    B.Link(1,2); B.Link(0,2,"Limit","Threshold");
+    B.Link(2,3,"Reached");
+    int32 Opens=0;
+    auto* Door=Scene.Spawn("Door","Open");
+    Door->InputReceived.AddLambda([&](FName,const FFlowIOEvent&){++Opens;});
+    auto* Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+    Runner->Graph=B.Graph;
+    if (!TestTrue(TEXT("Start"),Runner->Start())) return false;
+    FFlowIOPayload Data;
+    auto& Limit=Data.Fields.Add("Limit");
+    Limit.Type=EFlowIOType::Integer;
+    Limit.IntValue=2;
+    auto& Duration=Data.Fields.Add("Duration");
+    Duration.Type=EFlowIOType::Float;
+    Duration.FloatValue=-1;
+    Switch->EmitOutput("Pulse",Data);
+    TestTrue(TEXT("Invalid duration is rejected"),Runner->LastError.Contains(TEXT("Seconds")));
+    Duration.FloatValue=0;
+    Switch->EmitOutput("Pulse",Data);
+    TestEqual(TEXT("One pulse"),Opens,0);
+    Switch->EmitOutput("Pulse",Data);
+    TestEqual(TEXT("Connected zero delay and threshold two override literals"),Opens,1);
+    Runner->Stop();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOListenerPinsTest,"FlowIO.Mission.ListenerPins",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOListenerPinsTest::RunTest(const FString&)
+{
+    using namespace FlowIOTests;
+    FTestWorld Scene;
+    FBuilder B;
+    B.Add(E::OnOutput,"Switch","Arm").Port.Fields.Add("Step",EFlowIOType::Integer);
+    auto& Listener=B.Add(E::Listener,"Zone","Entered");
+    Listener.bStartByPin=true;
+    Listener.PassOutputs=2;
+    Listener.Port.Fields.Add("Count",EFlowIOType::Integer);
+    auto& Exit=Listener.AdditionalEvents.AddDefaulted_GetRef();
+    Exit.Id="Exited";
+    Exit.Fields.Add("Count",EFlowIOType::Integer);
+    B.Add(E::CallInput,"Log","First").Port.Fields.Add("Value",EFlowIOType::Integer);
+    B.Add(E::CallInput,"Log","Second");
+    B.Add(E::CallInput,"Log","Arrival").Port.Fields.Add("Value",EFlowIOType::Integer);
+    B.Add(E::CallInput,"Log","Departure").Port.Fields.Add("Value",EFlowIOType::Integer);
+    B.Add(E::OnOutput,"Switch","Disarm");
+    B.Link(0,1,"Out","Start");
+    B.Link(1,2,"Pass 1"); B.Link(0,2,"Step","Value");
+    B.Link(1,3,"Pass 2");
+    B.Link(1,4); B.Link(1,4,"Count","Value");
+    B.Link(1,5,"Event Exited"); B.Link(1,5,"Exited.Count","Value");
+    B.Link(6,1,"Out","Stop");
+    auto& Nodes=B.Graph->Nodes;
+    FFlowIOPlan Plan;
+    if (!TestTrue(TEXT("Independent event scopes"),B.Graph->Compile(Plan))) return false;
+    auto& Wire=B.Graph->Links[7];
+    Wire.Output="Count";
+    TestFalse(TEXT("Reject a field from the other event"),B.Graph->Compile(Plan));
+    Wire.Output="Exited.Count";
+    auto& PassData=B.Graph->Links[2];
+    PassData.From=Nodes[1].Id; PassData.Output="Count";
+    TestFalse(TEXT("Cannot read an event before it arrives"),B.Graph->Compile(Plan));
+    PassData.From=Nodes[0].Id; PassData.Output="Step";
+    Nodes[1].AdditionalEvents[0].Id="Entered";
+    TestTrue(TEXT("No duplicate listener ports"),!B.Graph->Compile(Plan) && Plan.Error.Contains(TEXT("distinct")));
+    Nodes[1].AdditionalEvents[0].Id="Exited";
+    auto* Control=Scene.Spawn("Switch",{},Nodes[0].Port);
+    Control->Outputs.Add(Nodes[6].Port);
+    auto CreateZone=[&]()
+    {
+        auto* C=Scene.Spawn("Zone",{},Nodes[1].Port);
+        C->Outputs.Add(Nodes[1].AdditionalEvents[0]);
+        return C;
+    };
+    auto* Zone=CreateZone();
+    auto* Log=Scene.Spawn("Log");
+    for (int32 I=2;I<=5;++I) Log->Inputs.Add(Nodes[I].Port);
+    TArray<FString> Calls;
+    Log->InputReceived.AddLambda([&](FName Name,const FFlowIOEvent& Event)
+    {
+        Calls.Add(Name.ToString()+FString::FromInt(Event.Data.Fields.FindRef("Value").IntValue));
+    });
+    auto* Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+    Runner->Graph=B.Graph;
+    Runner->PersistentId="PinTest";
+    if (!TestTrue(TEXT("Start"),Runner->Start())) return false;
+    auto Payload=[](FName Field,int32 Number)
+    {
+        FFlowIOPayload Data;
+        auto& Value=Data.Fields.Add(Field);
+        Value.Type=EFlowIOType::Integer;
+        Value.IntValue=Number;
+        return Data;
+    };
+    Zone->EmitOutput("Entered",Payload("Count",1));
+    Zone->EmitOutput("Exited",Payload("Count",2));
+    TestTrue(TEXT("Dormant until Start"),Calls.IsEmpty());
+    Control->EmitOutput("Arm",Payload("Step",7));
+    Control->EmitOutput("Arm",Payload("Step",8));
+    TestTrue(TEXT("Pass order and original context"),Calls==TArray<FString>{"First7","Second0","First8","Second0"});
+    Calls.Reset();
+    Zone->EmitOutput("Entered",Payload("Count",11));
+    Zone->EmitOutput("Exited",Payload("Count",12));
+    auto* IO=Scene.World->GetSubsystem<UFlowIOWorldSubsystem>();
+    TestTrue(TEXT("Reload active subscriptions"),IO->RestoreSave(IO->CaptureSave()));
+    Zone->EmitOutput("Exited",Payload("Count",13));
+    TestTrue(TEXT("Per-port dispatch, no replay or duplicate"),Calls==TArray<FString>{"Arrival11","Departure12","Departure13"});
+    Control->EmitOutput("Disarm",{});
+    Zone->EmitOutput("Entered",Payload("Count",14));
+    auto* Late=CreateZone();
+    Late->EmitOutput("Exited",Payload("Count",15));
+    TestEqual(TEXT("Stop detaches current and late targets"),Calls.Num(),3);
+    Control->EmitOutput("Arm",Payload("Step",9));
+    Late->EmitOutput("Exited",Payload("Count",16));
+    TestTrue(TEXT("Rearm late target once"),Calls.Num()==6 && Calls.Last()=="Departure16");
+    Runner->Stop();
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOMissionTest,"FlowIO.Mission.Runtime",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FFlowIOMissionTest::RunTest(const FString&)

@@ -4,6 +4,7 @@
 #include "FlowIOComponent.h"
 #include "FlowIOGraphActor.h"
 #include "GameFramework/HUD.h"
+#include "GameFramework/PlayerController.h"
 #include "GameFramework/GameModeBase.h"
 #include "FactoryDemo.generated.h"
 
@@ -47,8 +48,10 @@ public:
     AFactoryDoor();
     virtual void BeginPlay() override;
     void Close();
-    int32 Opens = 0;
-    bool bOpen = false;
+    virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+    UPROPERTY(Replicated) int32 Opens = 0;
+    UPROPERTY(ReplicatedUsing=OnRep_Open) bool bOpen = false;
+    UFUNCTION() void OnRep_Open();
 private:
     FVector ClosedPosition;
     void Receive(FName Port, const FFlowIOEvent& Event);
@@ -105,6 +108,9 @@ private:
     void AddDoor();
     void ToggleGuard();
     void Exercise();
+    void CheckNetwork();
+    bool bNetReady=false;
+    bool bNetChecked=false;
     TMap<FGuid,TWeakObjectPtr<AActor>> ExpectedInitiators;
 };
 
@@ -113,6 +119,17 @@ class AFactoryHUD : public AHUD
 {
     GENERATED_BODY()
     virtual void DrawHUD() override;
+};
+
+UCLASS()
+class AFactoryController : public APlayerController
+{
+    GENERATED_BODY()
+public:
+    UFUNCTION(Server,Reliable)
+    void ServerPressButton();
+private:
+    double NextPress=0;
 };
 
 UCLASS()

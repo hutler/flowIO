@@ -24,6 +24,7 @@ void AFlowIOGraphActor::CallChild(const FStep& Step, FFlowIOPayload Arguments,
         Follow(Step, "Timeout");
         return;
     }
+    Child->bAuthorityOnly = bAuthorityOnly;
     Child->Scope = ActiveScope;
     Child->Graph = Node.Subgraph;
     Child->RoleBindings = Node.Roles;

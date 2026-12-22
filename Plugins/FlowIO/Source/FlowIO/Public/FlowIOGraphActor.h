@@ -50,6 +50,13 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO")
     bool bAutoStart = true;
 
+    // Disable only for purely local effects. Graphs do not replicate their execution.
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="FlowIO|Network", meta=(ExposeOnSpawn="true"))
+    bool bAuthorityOnly = true;
+
+    UFUNCTION(BlueprintPure, Category="FlowIO")
+    bool IsRunning() const { return Active != nullptr; }
+
     UFUNCTION(BlueprintCallable, Category="FlowIO")
     bool Start();
 

@@ -202,7 +202,7 @@ bool UFlowIOWorldSubsystem::RestoreSave(const UFlowIOSaveGame* Save)
         const FFlowIOIdentity Id{It->GetScope(),It->PersistentId};
         if (!Pending.Contains(Id)) continue;
         FFlowIOPlan Plan;
-        if (Live.Contains(Id) || !It->Graph || !It->Graph->Compile(Plan) || It->bDraining) return false;
+        if ((It->bAuthorityOnly && GetWorld()->GetNetMode()==NM_Client) || Live.Contains(Id) || !It->Graph || !It->Graph->Compile(Plan) || It->bDraining) return false;
         Live.Add(Id,*It);
     }
     for (const auto& S : Save->States)

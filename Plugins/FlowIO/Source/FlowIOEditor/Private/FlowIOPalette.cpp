@@ -123,6 +123,7 @@ FReply SFlowIOWorkspace::SpawnShortcut(FInputChord Chord, const FVector2f& Locat
     FScopedTransaction Transaction(INVTEXT("Create FlowIO node"));
     FFlowIONode N;
     N.Op = *Op;
+    N.bStartByPin=N.Op==EFlowIOOp::Listener;
     Canvas->AddRule(N, Location);
     return FReply::Handled();
 }

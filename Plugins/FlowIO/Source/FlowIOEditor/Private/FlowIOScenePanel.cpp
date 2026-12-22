@@ -29,7 +29,7 @@ TSharedRef<SWidget> SFlowIOWorkspace::MakeScenePanel()
         +SVerticalBox::Slot().FillHeight(1)
         [SNew(SScrollBox) + SScrollBox::Slot()[SAssignNew(SceneRows, SVerticalBox)]]
         +SVerticalBox::Slot().AutoHeight().Padding(9)
-        [SNew(STextBlock).Text(LOCTEXT("Hint","Click to add   ·   Shift-click to bind")).AutoWrapText(true)];
+        [SNew(STextBlock).Text(LOCTEXT("Hint","Shift: bind   ·   Ctrl: listen / add event")).AutoWrapText(true)];
     Reindex();
     return Panel;
 }
@@ -85,7 +85,26 @@ void SFlowIOWorkspace::RefreshRows()
                     float Zoom;
                     GraphView->GetViewLocation(Offset, Zoom);
                     FVector2f Center = Offset + GraphView->GetCachedGeometry().GetLocalSize() * .5f / FMath::Max(Zoom, .1f);
-                    UseEndpoint(Rule, Center - FVector2f(90,40), FSlateApplication::Get().GetModifierKeys().IsShiftDown());
+                    const auto Modifiers=FSlateApplication::Get().GetModifierKeys();
+                    auto Endpoint=Rule;
+                    if (Rule.IsEvent() && Modifiers.IsControlDown())
+                    {
+                        const auto Selection=GraphView->GetSelectedNodes();
+                        auto* Node=Selection.Num()==1 ? Cast<UFlowIOEdNode>(*Selection.CreateConstIterator()) : nullptr;
+                        if (Node && Node->Rule.PinListener() && Node->Rule.TargetName==Rule.TargetName)
+                        {
+                            if (Node->Rule.EventPort(Rule.Port.Id)) return FReply::Handled();
+                            FScopedTransaction Tx(INVTEXT("Add listener event"));
+                            Node->Modify();
+                            Node->Rule.AdditionalEvents.Add(Rule.Port);
+                            Canvas->RefreshPins();
+                            NodeDetails->ForceRefresh();
+                            return FReply::Handled();
+                        }
+                        Endpoint.Op=EFlowIOOp::Listener;
+                        Endpoint.bStartByPin=true;
+                    }
+                    UseEndpoint(Endpoint, Center - FVector2f(90,40), Modifiers.IsShiftDown());
                     return FReply::Handled();
                 })
                 [

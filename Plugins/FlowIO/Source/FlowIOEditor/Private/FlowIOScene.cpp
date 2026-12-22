@@ -83,24 +83,30 @@ TArray<FFlowIOIssue> FFlowIOScene::Check(const UFlowIOGraph* Graph) const
             if (auto* Target = Roles.Find(Node.TargetName)) Node.TargetName = *Target;
             if (Call.IsValid()) Node.Id = Call;
             if ((!Node.IsEvent() && Node.Op != EFlowIOOp::CallInput && Node.Op != EFlowIOOp::WaitForOutput) || Node.TargetName.IsNone() || Node.Port.Id.IsNone()) continue;
-            const FGroup* Group = Groups.Find(Node.TargetName);
-            const FString Endpoint = Node.TargetName.ToString() + TEXT(".") + Node.Port.Id.ToString();
-            int32 Matched = 0;
-            TArray<FString> Invalid;
-            if (Group)
+            auto CheckPort=[&](const FFlowIOPort& Port)
             {
-                for (const auto& Weak : *Group)
-                    if (auto* C = Weak.Get())
-                    {
-                        if (Matches(*C, Node)) ++Matched;
-                        else Invalid.Add(C->GetOwner()->GetActorLabel());
-                    }
-            }
-            if (!Matched && Invalid.IsEmpty())
-                Result.Add({Node.Id, Endpoint + TEXT(" — no loaded actors. May be spawned later."), false});
-            if (Invalid.Num())
-                Result.Add({Node.Id, FString::Printf(TEXT("%s — %d/%d compatible. Check %s on %s"), *Endpoint, Matched,
-                    Matched + Invalid.Num(), (Node.IsEvent() || Node.Op==EFlowIOOp::WaitForOutput) ? TEXT("output") : TEXT("input"), *FString::Join(Invalid, TEXT(", "))), !Matched});
+                Node.Port=Port;
+                const FGroup* Group = Groups.Find(Node.TargetName);
+                const FString Endpoint = Node.TargetName.ToString() + TEXT(".") + Node.Port.Id.ToString();
+                int32 Matched = 0;
+                TArray<FString> Invalid;
+                if (Group)
+                {
+                    for (const auto& Weak : *Group)
+                        if (auto* C = Weak.Get())
+                        {
+                            if (Matches(*C, Node)) ++Matched;
+                            else Invalid.Add(C->GetOwner()->GetActorLabel());
+                        }
+                }
+                if (!Matched && Invalid.IsEmpty())
+                    Result.Add({Node.Id, Endpoint + TEXT(" — no loaded actors. May be spawned later."), false});
+                if (Invalid.Num())
+                    Result.Add({Node.Id, FString::Printf(TEXT("%s — %d/%d compatible. Check %s on %s"), *Endpoint, Matched,
+                        Matched + Invalid.Num(), (Node.IsEvent() || Node.Op==EFlowIOOp::WaitForOutput) ? TEXT("output") : TEXT("input"), *FString::Join(Invalid, TEXT(", "))), !Matched});
+            };
+            CheckPort(Rule.Port);
+            if (Rule.PinListener()) for (const auto& P:Rule.AdditionalEvents) CheckPort(P);
         }
     };
     Visit(Graph, {}, {});

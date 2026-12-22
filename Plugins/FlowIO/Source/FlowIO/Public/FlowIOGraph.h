@@ -79,8 +79,26 @@ struct FLOWIO_API FFlowIONode
     UPROPERTY(EditAnywhere, Category="Mission", meta=(EditCondition="Op == EFlowIOOp::SetMissionState || Op == EFlowIOOp::IsMissionState",EditConditionHides))
     FName Stage;
 
-    UPROPERTY(EditAnywhere, Category="Mission", meta=(EditCondition="Op == EFlowIOOp::Listener", EditConditionHides))
+    // Legacy assets subscribe at startup. New editor-created listeners wait for Start.
+    UPROPERTY(EditAnywhere, Category="Listener", meta=(EditCondition="Op == EFlowIOOp::Listener", EditConditionHides))
+    bool bStartByPin = false;
+
+    UPROPERTY(EditAnywhere, Category="Listener", meta=(EditCondition="Op == EFlowIOOp::Listener && !bStartByPin", EditConditionHides))
     bool bInitiallyEnabled = true;
+
+    UPROPERTY(EditAnywhere, Category="Listener", meta=(EditCondition="Op == EFlowIOOp::Listener && bStartByPin", EditConditionHides, ClampMin="0", ClampMax="32"))
+    int32 PassOutputs = 1;
+
+    UPROPERTY(EditAnywhere, Category="Listener", meta=(EditCondition="Op == EFlowIOOp::Listener && bStartByPin", EditConditionHides, TitleProperty="Id"))
+    TArray<FFlowIOPort> AdditionalEvents;
+
+    bool PinListener() const { return Op==EFlowIOOp::Listener && bStartByPin; }
+    static FName PassPin(int32 Index);
+    FName EventPin(FName Output) const;
+    FName FieldPin(FName Output,FName Field) const;
+    const FFlowIOPort* EventPort(FName Output) const;
+    bool IsEventPin(FName Pin) const;
+    bool OwnsField(FName ExecPin,FName Field) const;
 
     UPROPERTY()
     bool bExecWire = true;
