@@ -18,6 +18,15 @@ UENUM()
 enum class EFlowIODeliveryMode : uint8 { Immediate, WaitForTarget, RememberState };
 
 UENUM()
+enum class EFlowIORecipient : uint8
+{
+    Group UMETA(DisplayName="Whole group"),
+    Tagged UMETA(DisplayName="Exact tag"),
+    Source UMETA(DisplayName="Event source"),
+    Instigator UMETA(DisplayName="Event instigator")
+};
+
+UENUM()
 enum class EFlowIOWait : uint8 { Any, All };
 
 UENUM()
@@ -127,6 +136,15 @@ struct FLOWIO_API FFlowIONode
 
     UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::CallInput", EditConditionHides))
     EFlowIODeliveryMode DeliveryMode = EFlowIODeliveryMode::Immediate;
+
+    // Context modes only select actors already in the addressed group. Missing context selects nobody.
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::CallInput", EditConditionHides))
+    EFlowIORecipient Recipient = EFlowIORecipient::Group;
+
+    UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::CallInput && Recipient == EFlowIORecipient::Tagged", EditConditionHides))
+    FGameplayTag RequiredTag;
+
+    FString RecipientLabel() const;
 
     UPROPERTY(EditAnywhere, Category="Endpoint", meta=(EditCondition="Op == EFlowIOOp::CallInput && DeliveryMode != EFlowIODeliveryMode::Immediate", EditConditionHides, ClampMin="0.01", ClampMax="86400", Units="s"))
     float Lifetime = 30.f;

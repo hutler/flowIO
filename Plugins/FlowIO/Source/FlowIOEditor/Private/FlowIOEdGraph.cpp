@@ -273,6 +273,8 @@ namespace FlowIOEditor
                 Config=Def?Def->TargetName.ToString()+TEXT("  ·  ")+Def->Port.Id.ToString():FString(TEXT("[missing listener]"));
             }
             if (bEndpoint) Config = N.TargetName.ToString() + TEXT("  ·  ") + N.Port.Id.ToString();
+            if (N.Op==EFlowEditorOp::CallInput && N.Recipient!=EFlowIORecipient::Group)
+                Config+=TEXT("\n")+N.RecipientLabel();
             if (N.PinListener()) Config=N.TargetName.ToString()+TEXT("   /   Start by pin");
             if (N.Op==EFlowEditorOp::Listener && !N.PinListener() && !N.bInitiallyEnabled) Config+=TEXT("  /  Starts off");
             if (N.Op == EFlowEditorOp::WaitForOutput)
@@ -581,6 +583,8 @@ FText UFlowIOEdNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
             Rule.DeliveryMode == EFlowIODeliveryMode::WaitForTarget ? TEXT("Wait for Target") : TEXT("Remember State"), Rule.Lifetime);
     if (Rule.IsEvent() || Rule.Op == EFlowEditorOp::CallInput || Rule.Op == EFlowEditorOp::WaitForOutput)
         Title += FString::Printf(TEXT("\n%s  ·  %s"), *Rule.TargetName.ToString(), *Rule.Port.Id.ToString());
+    if (Rule.Op==EFlowEditorOp::CallInput && Rule.Recipient!=EFlowIORecipient::Group)
+        Title+=TEXT("\n")+Rule.RecipientLabel();
     if (Rule.Op == EFlowEditorOp::Delay || Rule.Op == EFlowEditorOp::Timer)
     {
         const auto* Duration=FindPin(FName("Seconds"),EGPD_Input);

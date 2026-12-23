@@ -98,7 +98,7 @@ void FFlowIORouteIndex::Read(AFlowIOGraphActor* Runner)
                 Row.Target = *Command;
                 Incoming.FindOrAdd(Command->TargetName).Add(Slot);
                 Outgoing.FindOrAdd(Event.TargetName).Add(Slot);
-                if (Event.PinListener() || Command->DeliveryMode != EFlowIODeliveryMode::Immediate) continue;
+                if (Event.PinListener() || Command->Recipient!=EFlowIORecipient::Group || Command->DeliveryMode != EFlowIODeliveryMode::Immediate) continue;
                 // Any extra wire, even a data edge, makes this a graph-only route.
                 if (Degree.FindRef(Event.Id)!=1 || Degree.FindRef(Id)!=1 || !Next.Contains(Event.Id)) continue;
                 const auto* Mid = Nodes.FindRef(Next[Event.Id][0]);

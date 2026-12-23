@@ -43,6 +43,10 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="FlowIO|Address", meta=(ExposeOnSpawn="true"))
     FName Scope;
 
+    // Exact-match filters on Call Input narrow the named group.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="FlowIO|Address")
+    FGameplayTagContainer RecipientTags;
+
     // Unique within Scope. Required for persisted identity, independent of TargetName.
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="FlowIO|Save", meta=(ExposeOnSpawn="true"))
     FName PersistentId;

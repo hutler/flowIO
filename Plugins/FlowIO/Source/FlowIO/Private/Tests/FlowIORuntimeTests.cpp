@@ -1267,6 +1267,56 @@ namespace FlowIOTests
     };
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIORecipientTest,"FlowIO.Integration.Recipients",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIORecipientTest::RunTest(const FString&)
+{
+    using namespace FlowIOTests;
+    FTestWorld Scene;
+    FBuilder B;
+    B.Add(E::OnOutput,"Doors","Signal");
+    B.Add(E::CallInput,"Doors","Open");
+    B.Link(0,1);
+    auto& Call=B.Graph->Nodes[1];
+    auto* West=Scene.Spawn("Doors","Open",B.Graph->Nodes[0].Port);
+    auto* East=Scene.Spawn("Doors","Open");
+    auto* Other=Scene.Spawn("Other","Open");
+    West->RecipientTags.AddTag(TAG_FlowIOTestAlarm);
+    Other->RecipientTags.AddTag(TAG_FlowIOTestAlarm);
+    TArray<FString> Calls;
+    West->InputReceived.AddLambda([&](FName,const FFlowIOEvent&){Calls.Add("W");});
+    East->InputReceived.AddLambda([&](FName,const FFlowIOEvent&){Calls.Add("E");});
+    Other->InputReceived.AddLambda([&](FName,const FFlowIOEvent&){Calls.Add("Other");});
+    auto* Runner=Scene.World->SpawnActor<AFlowIOGraphActor>();
+    Runner->Graph=B.Graph;
+    auto Check=[&](EFlowIORecipient Mode,AActor* Who,const TCHAR* Expected)
+    {
+        Calls.Reset();
+        Call.Recipient=Mode;
+        if (!TestTrue(TEXT("Start recipient graph"),Runner->Start())) return;
+        West->EmitOutput("Signal",{},Who);
+        Calls.Sort();
+        TestEqual(TEXT("Only addressed recipients"),FString::Join(Calls,TEXT("")),FString(Expected));
+        if (Calls.IsEmpty()) TestTrue(TEXT("No broadcast fallback"),Runner->LastError.Contains("NoTargets"));
+        Runner->Stop();
+    };
+    Check(EFlowIORecipient::Group,nullptr,TEXT("EW"));
+    FFlowIOPlan Plan;
+    Call.Recipient=EFlowIORecipient::Tagged;
+    TestFalse(TEXT("Reject empty tag"),B.Graph->Compile(Plan));
+    Call.RequiredTag=TAG_FlowIOTestAlarm;
+    Check(EFlowIORecipient::Tagged,nullptr,TEXT("W"));
+    Call.RequiredTag=TAG_FlowIOTestAlarm.GetTag().RequestDirectParent();
+    Check(EFlowIORecipient::Tagged,nullptr,TEXT(""));
+    Check(EFlowIORecipient::Source,East->GetOwner(),TEXT("W"));
+    Check(EFlowIORecipient::Instigator,East->GetOwner(),TEXT("E"));
+    Check(EFlowIORecipient::Instigator,nullptr,TEXT(""));
+    Check(EFlowIORecipient::Instigator,Other->GetOwner(),TEXT(""));
+    Call.DeliveryMode=EFlowIODeliveryMode::WaitForTarget;
+    TestFalse(TEXT("No implicit widening during late delivery"),B.Graph->Compile(Plan));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOControlDataPins,"FlowIO.Graph.ControlDataPins",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FFlowIOControlDataPins::RunTest(const FString&)

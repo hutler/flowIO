@@ -23,7 +23,8 @@ public:
 
     static FName ResolveScope(const AActor* Owner, FName Scope);
     FGroup FindTargets(FName Target, FName Scope = NAME_None);
-    FFlowIODelivery Dispatch(FName Target, FName Input, const FFlowIOEvent& Event, TArray<FString>* Details = nullptr, FName Scope = NAME_None);
+    FFlowIODelivery Dispatch(FName Target, FName Input, const FFlowIOEvent& Event, TArray<FString>* Details = nullptr,
+        FName Scope = NAME_None, EFlowIORecipient Recipient = EFlowIORecipient::Group, FGameplayTag RequiredTag = {});
     bool HasRecipient(FName Scope,FName Target,FName Input,const FFlowIOPayload& Data);
     bool Remember(FName Scope,FName Target,FName Input,const FFlowIOEvent& Event,float Lifetime);
 

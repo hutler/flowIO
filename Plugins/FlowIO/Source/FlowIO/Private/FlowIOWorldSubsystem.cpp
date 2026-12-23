@@ -81,10 +81,26 @@ void UFlowIOWorldSubsystem::Publish(const FFlowIOEvent& Event)
     }
 }
 
-FFlowIODelivery UFlowIOWorldSubsystem::Dispatch(FName Target, FName Input, const FFlowIOEvent& Event, TArray<FString>* Details, FName Scope)
+FFlowIODelivery UFlowIOWorldSubsystem::Dispatch(FName Target, FName Input, const FFlowIOEvent& Event, TArray<FString>* Details,
+    FName Scope, EFlowIORecipient Recipient, FGameplayTag RequiredTag)
 {
-    // Handlers can destroy or rename recipients during delivery.
-    const FGroup Snapshot = FindTargets(Target,Scope);
+    // Resolve membership before invoking any callback, including changes to recipient tags.
+    FGroup Snapshot = FindTargets(Target,Scope);
+    if (Recipient != EFlowIORecipient::Group)
+    {
+        Snapshot.RemoveAll([&](const TWeakObjectPtr<UFlowIOComponent>& Weak)
+        {
+            auto* C = Weak.Get();
+            if (!C || !IsValid(C->GetOwner())) return true;
+            switch (Recipient)
+            {
+            case EFlowIORecipient::Tagged: return !C->RecipientTags.HasTagExact(RequiredTag);
+            case EFlowIORecipient::Source: return C->GetOwner() != Event.Source.Get();
+            case EFlowIORecipient::Instigator: return C->GetOwner() != Event.Instigator.Get();
+            default: return true;
+            }
+        });
+    }
     FFlowIODelivery Result;
     Result.Matched = Snapshot.Num();
     if (DeliveryDepth >= 32)

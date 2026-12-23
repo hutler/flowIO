@@ -1,5 +1,16 @@
 #include "FlowIOGraph.h"
 
+FString FFlowIONode::RecipientLabel() const
+{
+    switch (Recipient)
+    {
+    case EFlowIORecipient::Tagged: return TEXT("Tag  ·  ") + RequiredTag.ToString();
+    case EFlowIORecipient::Source: return TEXT("Event source");
+    case EFlowIORecipient::Instigator: return TEXT("Event instigator");
+    default: return {};
+    }
+}
+
 FName FFlowIONode::SequencePin(int32 Index)
 {
     return FName(*FString::Printf(TEXT("Then %d"), Index + 1));
@@ -323,6 +334,13 @@ bool UFlowIOGraph::CompileInternal(FFlowIOPlan& Plan, const FFlowIOLink* Preview
             }
             if (N.Op == E::Listener && (!N.ListenerClass || N.ListenerClass->HasAnyClassFlags(CLASS_Abstract)))
                 return Fail(N.Id, TEXT("Choose a concrete listener class"));
+            if (N.Op == E::CallInput && N.Recipient != EFlowIORecipient::Group)
+            {
+                if (N.DeliveryMode != EFlowIODeliveryMode::Immediate)
+                    return Fail(N.Id,TEXT("Recipient filters require Immediate delivery"));
+                if (N.Recipient == EFlowIORecipient::Tagged && !N.RequiredTag.IsValid())
+                    return Fail(N.Id,TEXT("Select a Required Tag for this recipient filter"));
+            }
             if (N.Op == E::CallInput && N.DeliveryMode != EFlowIODeliveryMode::Immediate)
             {
                 if (!FMath::IsFinite(N.Lifetime) || N.Lifetime <= 0 || N.Lifetime > 86400)

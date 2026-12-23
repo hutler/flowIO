@@ -185,6 +185,7 @@ namespace FlowIOExamples
             : Graph(Asset), bPIE(bLive), bAnnotated(bTools), bBreakpoint(bStop), bNetwork(bServer) {}
         virtual bool Update() override
         {
+            const bool Tagged = Graph->GetFName()=="FG_TaggedDoors";
             if (!Window)
             {
                 if (bPIE)
@@ -192,7 +193,7 @@ namespace FlowIOExamples
                     if (GEditor->PlayWorld && GEditor->PlayWorld->HasBegunPlay())
                     {
                         for (TActorIterator<AFlowIOGraphActor> It(GEditor->PlayWorld); It; ++It)
-                            if (It->Graph == Graph.Get()) Debug = *It;
+                            if (It->Graph == Graph.Get() || (Tagged && It->Graph && It->Graph->GetFName()=="FG_Factory")) Debug = *It;
                     }
                     if (Debug.IsValid())
                         for (const FWorldContext& Context : GEngine->GetWorldContexts())
@@ -200,7 +201,7 @@ namespace FlowIOExamples
                             if (Context.WorldType != EWorldType::PIE || !Context.World() ||
                                 Context.World() == Debug->GetWorld() || !Context.World()->HasBegunPlay()) continue;
                             for (TActorIterator<AFlowIOGraphActor> It(Context.World()); It; ++It)
-                                if (It->Graph == Graph.Get()) Peer = *It;
+                                if (It->Graph == Graph.Get() || (Tagged && It->Graph && It->Graph->GetFName()=="FG_Factory")) Peer = *It;
                         }
                     if (bNetwork && Debug.IsValid() && Peer.IsValid() && Debug->GetWorld()->GetNetMode()==NM_Client)
                         Swap(Debug,Peer);
@@ -210,6 +211,20 @@ namespace FlowIOExamples
                         UE_LOG(LogTemp, Error, TEXT("PIE graph not found"));
                         return true;
                     }
+                }
+                if (Tagged)
+                {
+                    Debug->Stop();
+                    Debug->Graph=Graph.Get();
+                    Debug->SetActorLabel(TEXT("Tagged doors"));
+                    int32 Doors=0;
+                    for (TActorIterator<AActor> It(Debug->GetWorld());It;++It)
+                    {
+                        auto* C=It->FindComponentByClass<UFlowIOComponent>();
+                        if (C && C->GetTargetName()=="FactoryDoors" && ++Doors==1)
+                            C->RecipientTags.AddTag(Graph->Nodes[2].RequiredTag);
+                    }
+                    if (Doors!=2 || !Debug->Start()) { UE_LOG(LogTemp,Error,TEXT("Cannot start tagged door example")); return true; }
                 }
                 if (bAnnotated)
                 {
@@ -227,7 +242,7 @@ namespace FlowIOExamples
                     .AutoCenter(EAutoCenter::None).SaneWindowPlacement(false)
                     .CreateTitleBar(false).UseOSWindowBorder(false).SizingRule(ESizingRule::FixedSize)[Workspace.ToSharedRef()];
                 FSlateApplication::Get().AddWindow(Window.ToSharedRef());
-                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" || Graph->GetFName()=="FG_DoorState" ? 1 : Graph->GetFName()=="FG_Mission_01" ? 13 : 0], true);
+                Workspace->GraphView->SetNodeSelection(Workspace->Canvas->Nodes[bBreakpoint || Tagged || Graph->GetFName()=="FG_Access" ? 2 : Graph->GetFName()=="FG_OpenGroup" || Graph->GetFName()=="FG_DoorState" ? 1 : Graph->GetFName()=="FG_Mission_01" ? 13 : 0], true);
                 if (Graph->GetFName()=="FG_Mission_Block")
                 {
                     Workspace->GraphView->ClearSelectionSet();
@@ -256,7 +271,7 @@ namespace FlowIOExamples
                             {
                                 if (Port=="Open") ++*Count;
                             });
-                        if (C->GetTargetName() == "MainButton" && Graph->GetFName() == "FG_Factory")
+                        if (C->GetTargetName() == "MainButton" && (Tagged || Graph->GetFName() == "FG_Factory"))
                             C->EmitOutput("OnPressed", {}, GEditor->PlayWorld->GetFirstPlayerController());
                         if (C->GetTargetName() == "Alpha" && Graph->GetFName() == "FG_Reinforcements")
                         {
@@ -291,7 +306,7 @@ namespace FlowIOExamples
                         !Trace.Last().Description.Contains("paused") || !Debug->GetWorld()->IsPaused())
                         UE_LOG(LogTemp,Error,TEXT("Expected a suspended command before delivery"));
                 }
-                else if (Trace.Num() != (bDoors ? 3 : 5) || !Trace.Last().Description.Contains(bDoors ? "2/2 delivered" : "1/1 delivered") ||
+                else if (Trace.Num() != (bDoors || Tagged ? 3 : 5) || !Trace.Last().Description.Contains(bDoors ? "2/2 delivered" : "1/1 delivered") ||
                     Trace[0].Chain != Trace.Last().Chain || Debug->GetWaiting().Num())
                     UE_LOG(LogTemp, Error, TEXT("Unexpected PIE delivery trace"));
             }
@@ -357,6 +372,30 @@ bool FFlowIOTraceTest::RunTest(const FString& Parameters)
     auto* Guard = LoadObject<UFlowIOGraph>(nullptr, TEXT("/Game/FlowIOExamples/FG_Reinforcements.FG_Reinforcements"));
     if (Guard) { ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Guard,true)); }
     ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Asset,true,false,true));
+    ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFlowIOTagPreview, "FlowIO.Integration.TagPreview",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FFlowIOTagPreview::RunTest(const FString&)
+{
+    if (!FParse::Param(FCommandLine::Get(),TEXT("FlowIOCapture"))) return true;
+    if (!FEditorFileUtils::LoadMap(TEXT("/Game/FlowIOExamples/Factory"),false,true)) return false;
+    auto* Base=LoadObject<UFlowIOGraph>(nullptr,TEXT("/Game/FlowIOExamples/FG_Factory.FG_Factory"));
+    if (!Base || Base->Nodes.Num()!=3) return false;
+    auto* Draft=DuplicateObject<UFlowIOGraph>(Base,GetTransientPackage(),"FG_TaggedDoors");
+    Draft->Nodes[2].Recipient=EFlowIORecipient::Tagged;
+    Draft->Nodes[2].RequiredTag=FGameplayTag::RequestGameplayTag("FlowIO.Door.West");
+    Draft->Nodes[2].Position.X+=140;
+    FRequestPlaySessionParams Request;
+    Request.EditorPlaySettings=NewObject<ULevelEditorPlaySettings>();
+    Request.EditorPlaySettings->SetRunUnderOneProcess(true);
+    Request.EditorPlaySettings->SetPlayNetMode(EPlayNetMode::PIE_Standalone);
+    Request.EditorPlaySettings->SetPlayNumberOfClients(2);
+    Request.bAllowOnlineSubsystem=false;
+    GEditor->RequestPlaySession(Request);
+    ADD_LATENT_AUTOMATION_COMMAND(FlowIOExamples::FCapture(Draft,true));
     ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
     return true;
 }

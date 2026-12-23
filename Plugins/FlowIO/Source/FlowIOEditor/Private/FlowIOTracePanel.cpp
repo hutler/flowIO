@@ -118,6 +118,7 @@ void SFlowIOWorkspace::SelectTrace(AFlowIOGraphActor* Runner)
         Canvas->RecordedOutputs.Reset();
         Canvas->PendingNodes.Reset();
     }
+    if (Canvas.IsValid() && Diagnostics) Validate();
     if (!Runner) return;
     Runner->SetTracing(true);
     if (!bActive) RegisterActiveTimer(.08f,FWidgetActiveTimerDelegate::CreateSP(this,&SFlowIOWorkspace::UpdateTrace));

@@ -1,4 +1,5 @@
 #include "FlowIOAssetEditor.h"
+#include "FlowIOGraphActor.h"
 #include "FlowIORoutes.h"
 #include "SFlowIOWorkspace.h"
 #include "Editor.h"
@@ -271,7 +272,7 @@ void SFlowIOWorkspace::Construct(const FArguments&, UFlowIOGraph* Asset)
 
 SFlowIOWorkspace::~SFlowIOWorkspace()
 {
-    SelectTrace(nullptr);
+    if (DebugActor.IsValid()) DebugActor->SetTracing(false);
     if (GEditor) GEditor->UnregisterForUndo(this);
 }
 

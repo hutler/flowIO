@@ -40,6 +40,15 @@ bool FFlowIOSceneTest::RunTest(const FString& Parameters)
     const auto Issues = Scene.Check(Graph);
     TestTrue(TEXT("Incompatible actor identified"), Issues.Num() == 1 && !Issues[0].bError &&
         Issues[0].Message.Contains("Wrong door") && Issues[0].Message.Contains("Doors.Open"));
+    auto* West=Door->FindComponentByClass<UFlowIOComponent>();
+    auto& Call=Graph->Nodes[1];
+    Call.Recipient=EFlowIORecipient::Tagged;
+    Call.RequiredTag=FGameplayTag::RequestGameplayTag("FlowIO.Tests.Alarm");
+    TestTrue(TEXT("Missing tag is reported"),Scene.Check(Graph).ContainsByPredicate(
+        [](const auto& Item){return Item.Message.Contains(TEXT("FlowIO.Tests.Alarm"));}));
+    West->RecipientTags.AddTag(Call.RequiredTag);
+    TestTrue(TEXT("Ignore incompatible actors outside the filter"),Scene.Check(Graph).IsEmpty());
+    Call.Recipient=EFlowIORecipient::Group;
     World->DestroyWorld(false);
     if (!TestEqual(TEXT("Two endpoints"), Graph->Nodes.Num(), 2)) return false;
     TestTrue(TEXT("Addresses survive world destruction"), Graph->Nodes[0].Op == EFlowIOOp::OnOutput &&

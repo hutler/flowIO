@@ -95,12 +95,15 @@ TArray<FFlowIOIssue> FFlowIOScene::Check(const UFlowIOGraph* Graph) const
                     for (const auto& Weak : *Group)
                         if (auto* C = Weak.Get())
                         {
+                            if (Node.Op==EFlowIOOp::CallInput && Node.Recipient==EFlowIORecipient::Tagged &&
+                                !C->RecipientTags.HasTagExact(Node.RequiredTag)) continue;
                             if (Matches(*C, Node)) ++Matched;
                             else Invalid.Add(C->GetOwner()->GetActorLabel());
                         }
                 }
                 if (!Matched && Invalid.IsEmpty())
-                    Result.Add({Node.Id, Endpoint + TEXT(" — no loaded actors. May be spawned later."), false});
+                    Result.Add({Node.Id, Endpoint + (Node.Op==EFlowIOOp::CallInput && Node.Recipient==EFlowIORecipient::Tagged ?
+                        TEXT(" — no loaded actors with tag ") + Node.RequiredTag.ToString() : FString(TEXT(" — no loaded actors. May be spawned later."))), false});
                 if (Invalid.Num())
                     Result.Add({Node.Id, FString::Printf(TEXT("%s — %d/%d compatible. Check %s on %s"), *Endpoint, Matched,
                         Matched + Invalid.Num(), (Node.IsEvent() || Node.Op==EFlowIOOp::WaitForOutput) ? TEXT("output") : TEXT("input"), *FString::Join(Invalid, TEXT(", "))), !Matched});

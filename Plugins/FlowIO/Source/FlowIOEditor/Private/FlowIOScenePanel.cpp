@@ -1,5 +1,6 @@
 #include "SFlowIOWorkspace.h"
 #include "FlowIOComponent.h"
+#include "FlowIOGraphActor.h"
 #include "Editor.h"
 #include "IDetailsView.h"
 #include "ScopedTransaction.h"
@@ -21,7 +22,7 @@ TSharedRef<SWidget> SFlowIOWorkspace::MakeScenePanel()
             +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
             [SNew(STextBlock).Text(LOCTEXT("Scene","Scene I/O")).Font(FAppStyle::GetFontStyle("NormalFontBold"))]
             +SHorizontalBox::Slot().AutoWidth()
-            [SNew(SButton).Text(LOCTEXT("Refresh","Refresh")).OnClicked_Lambda([this]{ Reindex(); return FReply::Handled(); })]
+            [SNew(SButton).Text(LOCTEXT("Refresh","Refresh")).OnClicked_Lambda([this]{ return Validate(); })]
         ]
         +SVerticalBox::Slot().AutoHeight().Padding(7,0,7,5)
         [SNew(SSearchBox).HintText(LOCTEXT("Find","Target name or port"))
@@ -36,7 +37,10 @@ TSharedRef<SWidget> SFlowIOWorkspace::MakeScenePanel()
 
 void SFlowIOWorkspace::Reindex()
 {
-    Scene.Index(GEditor ? GEditor->GetEditorWorldContext().World() : nullptr);
+    // PIE can add or remove components and tags independently of the edit world.
+    auto* World=DebugActor.IsValid() ? DebugActor->GetWorld() :
+        (GEditor ? GEditor->GetEditorWorldContext().World() : nullptr);
+    Scene.Index(World);
     RefreshRows();
 }
 

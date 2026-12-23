@@ -677,12 +677,14 @@ void AFlowIOGraphActor::Deliver(const FStep& Step,const FFlowIOPayload& Data)
         const uint64 Before = Generation;
         auto* IO = GetWorld()->GetSubsystem<UFlowIOWorldSubsystem>();
         TArray<FString> Details;
-        const auto Delivery = IO->Dispatch(Node.TargetName, Node.Port.Id, Message, bTracing ? &Details : nullptr, AddressScope(Node));
+        const auto Delivery = IO->Dispatch(Node.TargetName, Node.Port.Id, Message, bTracing ? &Details : nullptr,
+            AddressScope(Node), Node.Recipient, Node.RequiredTag);
         if (Generation != Before) return;
         if (bTracing)
         {
             FString Info = Delivery.Matched ? FString::Printf(TEXT("%d/%d delivered   ·   %d skipped    %s"),
                 Delivery.Delivered,Delivery.Matched,Delivery.Skipped,*FString::Join(Details,TEXT("    "))) : TEXT("NoTargets");
+            if (Node.Recipient != EFlowIORecipient::Group) Info += TEXT("    /    ") + Node.RecipientLabel();
             for (const auto& Pair : Message.Data.Fields) Info += TEXT("    ") + Pair.Key.ToString() + TEXT("=") + ValueString(Pair.Value);
             Record(Step,Info);
         }

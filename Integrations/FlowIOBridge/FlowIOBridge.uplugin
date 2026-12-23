@@ -1,0 +1,17 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "0.1.0",
+    "FriendlyName": "FlowIO Bridge for FlowGraph",
+    "Description": "Optional Send FlowIO and Wait FlowIO nodes for FlowGraph 2.4.",
+    "Category": "Gameplay",
+    "CreatedBy": "hutler",
+    "EnabledByDefault": false,
+    "IsBetaVersion": true,
+    "CanContainContent": true,
+    "Modules": [{ "Name": "FlowIOBridge", "Type": "Runtime", "LoadingPhase": "Default" }],
+    "Plugins": [
+        { "Name": "FlowIO", "Enabled": true },
+        { "Name": "Flow", "Enabled": true }
+    ]
+}
